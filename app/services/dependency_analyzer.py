@@ -1,0 +1,3566 @@
+import ast
+import builtins
+import os
+from collections import defaultdict
+from importlib.util import resolve_name
+from pathlib import Path
+
+
+EXCLUDED_DIRS = {
+    ".git",
+    ".venv",
+    "venv",
+    "env",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".idea",
+    ".vscode",
+    "build",
+    "dist",
+    "target",
+    ".next",
+    ".nuxt",
+    ".tox",
+    "coverage",
+}
+
+
+def get_call_name(node: ast.AST) -> str | None:
+    """提取函数调用名称。"""
+
+    if isinstance(node, ast.Name):
+        return node.id
+
+    if isinstance(node, ast.Attribute):
+        prefix = get_call_name(node.value)
+
+        if prefix:
+            return f"{prefix}.{node.attr}"
+
+        return node.attr
+
+    if isinstance(node, ast.Call):
+        return get_call_name(node.func)
+
+    return None
+
+
+
+def get_root_name(node: ast.AST) -> str | None:
+    """提取属性调用最左侧的变量或模块名称。"""
+
+    while True:
+        if isinstance(node, ast.Attribute):
+            node = node.value
+        elif isinstance(node, ast.Call):
+            node = node.func
+        elif isinstance(node, ast.Subscript):
+            node = node.value
+        else:
+            break
+
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _annotation_type_name(node: ast.AST | None) -> str | None:
+    """从常见类型注解中提取类型名称。"""
+
+    if node is None:
+        return None
+
+    if isinstance(node, ast.Name):
+        return node.id
+
+    if isinstance(node, ast.Attribute):
+        return get_call_name(node)
+
+    if isinstance(node, ast.Subscript):
+        base_name = get_call_name(node.value) or ""
+        short_name = base_name.rsplit(".", 1)[-1]
+
+        if short_name in {"Optional", "Union", "Annotated"}:
+            items = (
+                node.slice.elts
+                if isinstance(node.slice, ast.Tuple)
+                else [node.slice]
+            )
+
+            for item in items:
+                item_name = _annotation_type_name(item)
+                if item_name not in {None, "None", "NoneType"}:
+                    return item_name
+
+            return None
+
+        base_type = _annotation_type_name(node.value)
+        aliases = {
+            "List": "list",
+            "Dict": "dict",
+            "Set": "set",
+            "Tuple": "tuple",
+        }
+        return aliases.get(base_type, base_type)
+
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        left_name = _annotation_type_name(node.left)
+
+        if left_name not in {None, "None", "NoneType"}:
+            return left_name
+
+        return _annotation_type_name(node.right)
+
+    return None
+
+PATH_TYPE_NAMES = {
+    "Path",
+    "PurePath",
+    "PosixPath",
+    "WindowsPath",
+}
+
+KNOWN_SESSION_FACTORIES = {
+    "SessionLocal": "Session",
+    "AsyncSessionLocal": "AsyncSession",
+}
+
+# 已知工厂函数及外部 API 的返回类型
+KNOWN_FACTORY_RETURN_TYPES = {
+    # SQLAlchemy
+    "select": "Select",
+
+    # subprocess
+    "subprocess.run": "CompletedProcess",
+
+    # JSON
+    "json.JSONDecoder": "JSONDecoder",
+
+    # 正则表达式
+    "re.findall": "list",
+}
+
+
+# 已知外部对象的属性类型
+KNOWN_ATTRIBUTE_TYPES = {
+    # subprocess.CompletedProcess
+    ("CompletedProcess", "stdout"): "str",
+    ("CompletedProcess", "stderr"): "str",
+
+    # OpenAI SDK
+    ("OpenAI", "chat"): "OpenAIChat",
+    ("OpenAIChat", "completions"): "OpenAICompletions",
+
+    # OpenAI ChatCompletion
+    ("ChatCompletion", "choices"): "list",
+    ("ChatCompletionChoice", "message"): "ChatCompletionMessage",
+    ("ChatCompletionMessage", "content"): "str",
+}
+
+
+# 已知外部容器属性的元素类型
+KNOWN_ATTRIBUTE_ITEM_TYPES = {
+    ("ChatCompletion", "choices"): "ChatCompletionChoice",
+}
+
+CALL_RETURN_TYPES = {
+    ("Path", "resolve"): "Path",
+    ("Path", "absolute"): "Path",
+    ("Path", "expanduser"): "Path",
+    ("Path", "joinpath"): "Path",
+    ("Path", "with_name"): "Path",
+    ("Path", "with_suffix"): "Path",
+    ("Path", "read_text"): "str",
+    ("Path", "read_bytes"): "bytes",
+
+# OpenAI SDK
+("OpenAICompletions", "create"): "ChatCompletion",
+
+    ("Pattern", "match"): "Match",
+    ("Pattern", "search"): "Match",
+    ("Pattern", "fullmatch"): "Match",
+
+    ("str", "split"): "list",
+    ("str", "splitlines"): "list",
+    ("str", "partition"): "tuple",
+    ("str", "rpartition"): "tuple",
+    # 字符串方法
+    ("str", "strip"): "str",
+    ("str", "rstrip"): "str",
+    ("str", "lstrip"): "str",
+    ("str", "replace"): "str",
+    ("str", "lower"): "str",
+    ("str", "upper"): "str",
+    ("str", "casefold"): "str",
+
+    # SQLAlchemy Select
+    ("Select", "where"): "Select",
+    ("Select", "filter"): "Select",
+    ("Select", "filter_by"): "Select",
+    ("Select", "order_by"): "Select",
+    ("Select", "offset"): "Select",
+    ("Select", "limit"): "Select",
+
+    # JSONDecoder
+    ("JSONDecoder", "raw_decode"): "tuple",
+
+    # Pydantic ValidationError
+    ("ValidationError", "errors"): "list",
+
+    # OpenAI SDK
+    ("OpenAICompletions", "create"): "ChatCompletion",
+
+}
+
+
+
+
+# 已知外部对象属性中的列表元素类型
+KNOWN_ATTRIBUTE_ITEM_TYPES = {
+    ("ChatCompletion", "choices"): "ChatCompletionChoice",
+}
+
+def _annotation_element_type_name(
+    node: ast.AST | None,
+) -> str | None:
+    """提取容器类型注解中的元素类型。"""
+
+    if not isinstance(node, ast.Subscript):
+        return None
+
+    base_name = _annotation_type_name(node.value)
+
+    if base_name in {"Optional", "Union", "Annotated"}:
+        items = (
+            node.slice.elts
+            if isinstance(node.slice, ast.Tuple)
+            else [node.slice]
+        )
+
+        for item in items:
+            result = _annotation_element_type_name(item)
+            if result:
+                return result
+
+        return None
+
+    if base_name in {
+        "list", "List",
+        "set", "Set",
+        "tuple", "Tuple",
+        "Sequence", "Iterable",
+        "Iterator", "Generator",
+    }:
+        item_node = node.slice
+
+        if isinstance(item_node, ast.Tuple):
+            if not item_node.elts:
+                return None
+
+            item_node = item_node.elts[0]
+
+        return _annotation_type_name(item_node)
+
+    if base_name in {"dict", "Dict", "Mapping"}:
+        if isinstance(node.slice, ast.Tuple) and node.slice.elts:
+            return _annotation_type_name(
+                node.slice.elts[0]
+            )
+
+    return None
+
+def _annotation_dict_value_type_name(
+    node: ast.AST | None,
+) -> str | None:
+    """提取字典类型注解中的 Value 类型。"""
+
+    if isinstance(node, ast.BinOp) and isinstance(
+        node.op, ast.BitOr
+    ):
+        return (
+            _annotation_dict_value_type_name(node.left)
+            or _annotation_dict_value_type_name(node.right)
+        )
+
+    if not isinstance(node, ast.Subscript):
+        return None
+
+    base_name = _annotation_type_name(node.value)
+
+    if base_name in {"Optional", "Union", "Annotated"}:
+        items = (
+            node.slice.elts
+            if isinstance(node.slice, ast.Tuple)
+            else [node.slice]
+        )
+
+        for item in items:
+            result = _annotation_dict_value_type_name(item)
+            if result:
+                return result
+
+        return None
+
+    if base_name in {
+        "dict",
+        "Dict",
+        "Mapping",
+        "MutableMapping",
+        "DefaultDict",
+    }:
+        if (
+            isinstance(node.slice, ast.Tuple)
+            and len(node.slice.elts) >= 2
+        ):
+            return _annotation_type_name(
+                node.slice.elts[1]
+            )
+
+    return None
+
+
+
+BUILTIN_CONSTRUCTOR_TYPES = {
+    "bool": "bool",
+    "bytes": "bytes",
+    "bytearray": "bytearray",
+    "complex": "complex",
+    "dict": "dict",
+    "defaultdict": "dict",
+    "float": "float",
+    "frozenset": "frozenset",
+    "int": "int",
+    "list": "list",
+    "object": "object",
+    "set": "set",
+    "str": "str",
+    "tuple": "tuple",
+    "type": "type",
+}
+
+
+def _infer_expression_type(
+    node: ast.AST | None,
+    variable_types: dict[str, str] | None = None,
+    function_return_types: dict[str, str] | None = None,
+    class_field_types: dict[str, dict[str, str]] | None = None,
+) -> str | None:
+    """根据表达式推断变量类型，避免把普通函数名误当成返回类型。"""
+
+    if node is None:
+        return None
+
+    variable_types = variable_types or {}
+    function_return_types = function_return_types or {}
+    class_field_types = class_field_types or {}
+
+    if isinstance(node, ast.Name):
+        return variable_types.get(node.id)
+
+    if isinstance(node, ast.Attribute):
+        attribute_name = get_call_name(node)
+
+        if attribute_name in variable_types:
+            return variable_types[attribute_name]
+
+        receiver_type = _infer_expression_type(
+            node.value,
+            variable_types,
+            function_return_types,
+            class_field_types,
+        )
+
+        if receiver_type is None:
+            receiver_type = variable_types.get(
+                get_call_name(node.value)
+            )
+
+        if receiver_type:
+            receiver_short_name = receiver_type.rsplit(".", 1)[-1]
+
+            known_attribute_type = KNOWN_ATTRIBUTE_TYPES.get(
+                (receiver_short_name, node.attr)
+            )
+
+            if known_attribute_type:
+                return known_attribute_type
+
+            fields = class_field_types.get(
+                receiver_short_name,
+                {},
+            )
+
+            return fields.get(node.attr)
+
+        return None
+
+    if isinstance(node, ast.Subscript):
+        # 1. 处理 TypedDict 字段访问
+        if (
+            isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+        ):
+            container_type = _infer_expression_type(
+                node.value,
+                variable_types,
+                function_return_types,
+                class_field_types,
+            )
+
+            if container_type:
+                fields = class_field_types.get(
+                    container_type.rsplit(".", 1)[-1],
+                    {},
+                )
+
+                field_type = fields.get(node.slice.value)
+
+                if field_type:
+                    return field_type
+
+        # 2. 处理外部对象属性中的列表元素
+        if isinstance(node.value, ast.Attribute):
+            item_type = _infer_iterable_item_type(
+                node.value,
+                variable_types,
+                function_return_types,
+                class_field_types=class_field_types,
+            )
+
+            if item_type:
+                return item_type
+
+        # 2. 处理普通字典及嵌套字典下标访问
+        root_name = get_root_name(node)
+        subscript_depth = 0
+        current = node.value
+
+        while isinstance(current, ast.Subscript):
+            subscript_depth += 1
+            current = current.value
+
+        if root_name:
+            dict_value_type = variable_types.get(
+                f"{root_name}" + "{}" * (subscript_depth + 1)
+            )
+
+            if dict_value_type:
+                return dict_value_type
+
+        # 3. 处理列表、元组等容器下标访问
+        root_name = get_root_name(node)
+
+        if root_name:
+            return variable_types.get(
+                f"{root_name}[]"
+            )
+
+        return None
+
+    # 函数调用
+    if isinstance(node, ast.Call):
+
+        # 普通函数、类构造器或工厂函数
+        if isinstance(node.func, ast.Name):
+            function_name = node.func.id
+
+            if function_name in KNOWN_SESSION_FACTORIES:
+                return KNOWN_SESSION_FACTORIES[function_name]
+
+            # 识别已知工厂函数
+            if function_name in KNOWN_FACTORY_RETURN_TYPES:
+                return KNOWN_FACTORY_RETURN_TYPES[function_name]
+
+            if function_name in {
+                "sessionmaker",
+                "async_sessionmaker",
+            }:
+                return "sessionmaker_factory"
+
+            # 调用已经识别的 Session 工厂变量
+            callee_type = variable_types.get(function_name)
+
+            if callee_type == "sessionmaker_factory":
+                if function_name == "AsyncSessionLocal":
+                    return "AsyncSession"
+
+                return "Session"
+
+            if function_name in BUILTIN_CONSTRUCTOR_TYPES:
+                return BUILTIN_CONSTRUCTOR_TYPES[function_name]
+
+            # 优先使用函数返回值注解或静态推断结果
+            if function_name in function_return_types:
+                return function_return_types[function_name]
+
+            # 支持以下划线开头的私有类
+            class_name = function_name.lstrip("_")
+
+            if class_name[:1].isupper():
+                return function_name
+
+            return None
+
+        # 属性方法调用
+        if isinstance(node.func, ast.Attribute):
+            function_name = get_call_name(node.func)
+
+            if function_name in KNOWN_FACTORY_RETURN_TYPES:
+                return KNOWN_FACTORY_RETURN_TYPES[function_name]
+
+            # 环境变量读取，优先根据默认值推断返回类型
+            if (
+                function_name == "os.getenv"
+                and len(node.args) >= 2
+            ):
+                return _infer_expression_type(
+                    node.args[1],
+                    variable_types,
+                    function_return_types,
+                    class_field_types,
+                )
+
+            if function_name in function_return_types:
+                return function_return_types[function_name]
+
+            # 正则表达式编译
+            if function_name == "re.compile":
+                return "Pattern"
+
+            receiver_type = _infer_expression_type(
+                node.func.value,
+                variable_types,
+                function_return_types,
+                class_field_types,
+            )
+
+            if receiver_type is None:
+                receiver_name = get_call_name(node.func.value)
+                receiver_type = variable_types.get(receiver_name)
+
+            # 字典 get() 方法的返回类型推断
+            if node.func.attr == "get":
+                # 优先根据 TypedDict 字段注解推断
+                if (
+                    receiver_type
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                ):
+                    fields = class_field_types.get(
+                        receiver_type.rsplit(".", 1)[-1],
+                        {},
+                    )
+
+                    field_type = fields.get(
+                        node.args[0].value
+                    )
+
+                    if field_type:
+                        return field_type
+
+                # 没有字段注解时，根据默认值推断
+                default_node = (
+                    node.args[1]
+                    if len(node.args) >= 2
+                    else None
+                )
+
+                if default_node is not None:
+                    return _infer_expression_type(
+                        default_node,
+                        variable_types,
+                        function_return_types,
+                        class_field_types,
+                    )
+
+                return None
+
+            return CALL_RETURN_TYPES.get(
+                (receiver_type, node.func.attr)
+            )
+
+        return None
+
+    # 容器
+    if isinstance(node, ast.List):
+        return "list"
+
+    if isinstance(node, ast.Dict):
+        return "dict"
+
+    if isinstance(node, ast.Set):
+        return "set"
+
+    if isinstance(node, ast.Tuple):
+        return "tuple"
+
+    if isinstance(node, (ast.ListComp, ast.GeneratorExp)):
+        return (
+            "list"
+            if isinstance(node, ast.ListComp)
+            else "generator"
+        )
+
+    if isinstance(node, ast.DictComp):
+        return "dict"
+
+    if isinstance(node, ast.SetComp):
+        return "set"
+
+    # 字符串和数字
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            return "bool"
+
+        if isinstance(node.value, str):
+            return "str"
+
+        if isinstance(node.value, bytes):
+            return "bytes"
+
+        if isinstance(node.value, int):
+            return "int"
+
+        if isinstance(node.value, float):
+            return "float"
+
+    # pathlib.Path 的路径拼接
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, ast.Div):
+            left_type = _infer_expression_type(
+                node.left,
+                variable_types,
+                function_return_types,
+                class_field_types,
+            )
+
+            if left_type is None:
+                left_type = variable_types.get(
+                    get_root_name(node.left)
+                )
+
+            if left_type in PATH_TYPE_NAMES:
+                return left_type
+
+        # 字符串拼接
+        if isinstance(node.op, ast.Add):
+            left_type = _infer_expression_type(
+                node.left,
+                variable_types,
+                function_return_types,
+                class_field_types,
+            )
+            right_type = _infer_expression_type(
+                node.right,
+                variable_types,
+                function_return_types,
+                class_field_types,
+            )
+            if left_type == right_type and left_type in {
+                "str", "bytes", "list", "tuple",
+            }:
+                return left_type
+
+    # 布尔表达式，例如 value or ""、value and default
+    if isinstance(node, ast.BoolOp):
+        inferred_types = []
+
+        for value in node.values:
+            value_type = _infer_expression_type(
+                value,
+                variable_types,
+                function_return_types,
+                class_field_types,
+            )
+
+            if value_type is None:
+                if (
+                    isinstance(value, ast.Constant)
+                    and value.value is None
+                ):
+                    continue
+
+                return None
+
+            inferred_types.append(value_type)
+
+        if (
+            inferred_types
+            and all(
+                item == inferred_types[0]
+                for item in inferred_types
+            )
+        ):
+            return inferred_types[0]
+
+        return None
+
+    if isinstance(node, ast.IfExp):
+        body_type = _infer_expression_type(
+            node.body, variable_types, function_return_types,
+            class_field_types
+        )
+        else_type = _infer_expression_type(
+            node.orelse, variable_types, function_return_types,
+            class_field_types
+        )
+        if body_type == else_type:
+            return body_type
+        return body_type or else_type
+
+    if isinstance(node, ast.Await):
+        return _infer_expression_type(
+            node.value,
+            variable_types,
+            function_return_types,
+            class_field_types,
+        )
+
+    # f-string
+    if isinstance(node, ast.JoinedStr):
+        return "str"
+
+    return None
+
+
+def _infer_iterable_item_type(
+    node: ast.AST,
+    variable_types: dict[str, str],
+    function_return_types: dict[str, str] | None = None,
+    function_return_item_types: dict[str, str] | None = None,
+    class_field_types: dict[str, dict[str, str]] | None = None,
+    class_field_item_types: dict[tuple[str, str], str] | None = None,
+) -> str | None:
+    """推断可迭代对象中的元素类型。"""
+
+    function_return_types = function_return_types or {}
+    function_return_item_types = function_return_item_types or {}
+    class_field_types = class_field_types or {}
+    class_field_item_types = class_field_item_types or {}
+
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Attribute):
+            receiver_type = _infer_expression_type(
+                node.func.value,
+                variable_types,
+                function_return_types,
+                class_field_types,
+            )
+
+            method_name = node.func.attr
+
+            # 处理 TypedDict 的 get() 方法
+            if (
+                method_name == "get"
+                and receiver_type
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                field_key = (
+                    receiver_type.rsplit(".", 1)[-1],
+                    node.args[0].value,
+                )
+
+                item_type = class_field_item_types.get(
+                    field_key
+                )
+
+                if item_type:
+                    return item_type
+
+                # 根据默认容器推断元素类型
+                default_node = (
+                    node.args[1]
+                    if len(node.args) >= 2
+                    else None
+                )
+
+                if default_node is not None:
+                    default_item_type = _infer_iterable_item_type(
+                        default_node,
+                        variable_types,
+                        function_return_types,
+                        function_return_item_types,
+                        class_field_types,
+                        class_field_item_types,
+                    )
+
+                    if default_item_type:
+                        return default_item_type
+
+            if (
+                receiver_type == "str"
+                and method_name in {"split", "splitlines"}
+            ):
+                return "str"
+
+            if (
+                receiver_type == "Pattern"
+                and method_name == "finditer"
+            ):
+                return "Match"
+
+            if (
+                receiver_type == "dict"
+                and method_name == "items"
+            ):
+                return "tuple"
+
+        elif isinstance(node.func, ast.Name):
+            function_name = node.func.id
+            item_type = function_return_item_types.get(function_name)
+            if item_type:
+                return item_type
+
+    # 类字段中的容器元素类型，例如 diagnosis.findings: list[Finding]。
+    if isinstance(node, ast.Attribute):
+        receiver_type = _infer_expression_type(
+            node.value,
+            variable_types,
+            function_return_types,
+            class_field_types,
+        )
+
+        # 识别已知外部对象属性中的列表元素
+        receiver_short_name = (
+            receiver_type.rsplit(".", 1)[-1]
+            if receiver_type
+            else None
+        )
+
+        if receiver_short_name:
+            known_item_type = KNOWN_ATTRIBUTE_ITEM_TYPES.get(
+                (receiver_short_name, node.attr)
+            )
+
+            if known_item_type:
+                return known_item_type
+
+        # 保留原来的类字段容器类型推断
+        if receiver_type:
+            item_type = class_field_item_types.get(
+                (
+                    receiver_type.rsplit(".", 1)[-1],
+                    node.attr,
+                )
+            )
+
+            if item_type:
+                return item_type
+
+    # 列表、元组和字符串拼接
+    if (
+        isinstance(node, ast.BinOp)
+        and isinstance(node.op, ast.Add)
+    ):
+        left_type = _infer_expression_type(
+            node.left,
+            variable_types,
+            function_return_types,
+            class_field_types,
+        )
+
+        right_type = _infer_expression_type(
+            node.right,
+            variable_types,
+            function_return_types,
+            class_field_types,
+        )
+
+        # 字符串拼接
+        if left_type == right_type == "str":
+            return "str"
+
+        # 列表或元组拼接
+        if (
+            left_type == right_type
+            and left_type in {"list", "tuple"}
+        ):
+            left_item_type = _infer_iterable_item_type(
+                node.left,
+                variable_types,
+                function_return_types,
+                function_return_item_types,
+                class_field_types,
+                class_field_item_types,
+            )
+
+            right_item_type = _infer_iterable_item_type(
+                node.right,
+                variable_types,
+                function_return_types,
+                function_return_item_types,
+                class_field_types,
+                class_field_item_types,
+            )
+
+            if (
+                left_item_type is not None
+                and left_item_type == right_item_type
+            ):
+                return left_item_type
+
+    # 变量的容器元素类型
+    root_name = get_root_name(node)
+
+    if root_name:
+        item_type = variable_types.get(f"{root_name}[]")
+        if item_type:
+            return item_type
+
+    # 列表、元组、集合字面量
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        if node.elts:
+            return _infer_expression_type(
+                node.elts[0],
+                variable_types,
+                function_return_types,
+                class_field_types,
+            )
+
+    # 推断字典推导式、列表推导式等的元素类型
+    if isinstance(node, ast.ListComp):
+        return _infer_expression_type(
+            node.elt,
+            variable_types,
+            function_return_types,
+            class_field_types,
+        )
+
+    if isinstance(node, ast.GeneratorExp):
+        return _infer_expression_type(
+            node.elt,
+            variable_types,
+            function_return_types,
+            class_field_types,
+        )
+
+    return None
+
+
+
+def _infer_dict_value_type(
+    node: ast.AST | None,
+    variable_types: dict[str, str] | None = None,
+    function_return_types: dict[str, str] | None = None,
+    class_field_types: dict[str, dict[str, str]] | None = None,
+    depth: int = 1,
+) -> str | None:
+    """推断字典或 defaultdict 中指定层级的 Value 类型。"""
+
+    variable_types = variable_types or {}
+    function_return_types = function_return_types or {}
+    class_field_types = class_field_types or {}
+
+    if node is None or depth < 1:
+        return None
+
+    # 处理已经记录类型的变量及属性
+    if isinstance(node, (ast.Name, ast.Attribute)):
+        container_name = get_call_name(node)
+
+        if container_name:
+            return variable_types.get(
+                f"{container_name}" + "{}" * depth
+            )
+
+    # 处理字典下标访问
+    if isinstance(node, ast.Subscript):
+        root_name = get_root_name(node)
+        subscript_depth = 0
+        current = node
+
+        while isinstance(current, ast.Subscript):
+            subscript_depth += 1
+            current = current.value
+
+        if root_name:
+            return variable_types.get(
+                f"{root_name}" + "{}" * (
+                    subscript_depth + depth
+                )
+            )
+
+        return None
+
+    # 处理 defaultdict(factory)
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "defaultdict"
+    ):
+        if not node.args:
+            return None
+
+        factory = node.args[0]
+
+        # lambda: defaultdict(set) 等嵌套形式
+        if isinstance(factory, ast.Lambda):
+            if depth == 1:
+                return _infer_expression_type(
+                    factory.body,
+                    variable_types,
+                    function_return_types,
+                    class_field_types,
+                )
+
+            return _infer_dict_value_type(
+                factory.body,
+                variable_types,
+                function_return_types,
+                class_field_types,
+                depth - 1,
+            )
+
+        # defaultdict(set)、defaultdict(list) 等形式
+        if isinstance(factory, ast.Name):
+            if depth > 1:
+                return None
+
+            return (
+                BUILTIN_CONSTRUCTOR_TYPES.get(factory.id)
+                or function_return_types.get(factory.id)
+                or (
+                    factory.id
+                    if factory.id[:1].isupper()
+                    else None
+                )
+            )
+
+        if depth == 1:
+            return _infer_expression_type(
+                factory,
+                variable_types,
+                function_return_types,
+                class_field_types,
+            )
+
+        return _infer_dict_value_type(
+            factory,
+            variable_types,
+            function_return_types,
+            class_field_types,
+            depth - 1,
+        )
+
+    # 处理普通字典字面量
+    if isinstance(node, ast.Dict):
+        if depth == 1:
+            value_types = [
+                _infer_expression_type(
+                    value,
+                    variable_types,
+                    function_return_types,
+                    class_field_types,
+                )
+                for value in node.values
+            ]
+        else:
+            value_types = [
+                _infer_dict_value_type(
+                    value,
+                    variable_types,
+                    function_return_types,
+                    class_field_types,
+                    depth - 1,
+                )
+                for value in node.values
+            ]
+
+        if (
+            value_types
+            and all(
+                item is not None and item == value_types[0]
+                for item in value_types
+            )
+        ):
+            return value_types[0]
+
+    return None
+
+
+
+
+class _VariableTypeCollector(ast.NodeVisitor):
+    """收集当前作用域中可以静态推断的变量及实例属性类型。"""
+
+
+
+    def __init__(
+        self,
+        initial_types: dict[str, str] | None = None,
+        function_return_types: dict[str, str] | None = None,
+        function_return_item_types: dict[str, str] | None = None,
+        class_field_types: dict[str, dict[str, str]] | None = None,
+        class_field_item_types: dict[tuple[str, str], str] | None = None,
+    ):
+        self.types: dict[str, str] = dict(
+            initial_types or {}
+        )
+
+        # 保存每个函数调用的接收对象类型
+        self.call_receiver_types: dict[int, str | None] = {}
+
+        self.annotated_names: set[str] = set()
+
+        self.function_return_types: dict[str, str] = dict(
+            function_return_types or {}
+        )
+
+        self.function_return_item_types: dict[str, str] = dict(
+            function_return_item_types or {}
+        )
+
+        self.class_field_types: dict[str, dict[str, str]] = dict(
+            class_field_types or {}
+        )
+
+        self.class_field_item_types: dict[
+            tuple[str, str], str
+        ] = dict(class_field_item_types or {})
+
+    def visit_Call(self, node: ast.Call):
+        """记录函数调用接收对象的类型。"""
+
+        if isinstance(node.func, ast.Attribute):
+            receiver_type = _infer_expression_type(
+                node.func.value,
+                self.types,
+                self.function_return_types,
+                self.class_field_types,
+            )
+
+            self.call_receiver_types[id(node)] = receiver_type
+
+        self.generic_visit(node)
+
+    @staticmethod
+    def _target_name(target: ast.AST) -> str | None:
+        if isinstance(target, ast.Name):
+            return target.id
+
+        if isinstance(target, ast.Attribute):
+            return get_call_name(target)
+
+        return None
+
+    def _record(
+        self,
+        target: ast.AST,
+        type_name: str | None,
+    ):
+        target_name = self._target_name(target)
+
+        if target_name and type_name:
+            self.types[target_name] = type_name
+
+    def visit_AnnAssign(self, node: ast.AnnAssign):
+        target_name = self._target_name(node.target)
+
+        if target_name:
+            type_name = _annotation_type_name(node.annotation)
+
+            if type_name:
+                self._record(node.target, type_name)
+                self.annotated_names.add(target_name)
+
+            item_type = _annotation_element_type_name(
+                node.annotation
+            )
+
+            if item_type:
+                self.types[f"{target_name}[]"] = item_type
+
+            dict_value_type = _annotation_dict_value_type_name(
+                node.annotation
+            )
+
+            if dict_value_type:
+                self.types[f"{target_name}{{}}"] = dict_value_type
+
+        if node.value is not None:
+            self.visit(node.value)
+
+    def visit_Assign(self, node: ast.Assign):
+        type_name = _infer_expression_type(
+            node.value,
+            self.types,
+            self.function_return_types,
+            self.class_field_types,
+        )
+
+        item_type = _infer_iterable_item_type(
+            node.value,
+            self.types,
+            self.function_return_types,
+            self.function_return_item_types,
+            self.class_field_types,
+            self.class_field_item_types,
+        )
+
+        dict_value_types = []
+
+        depth = 1
+
+        while True:
+            value_type = _infer_dict_value_type(
+                node.value,
+                self.types,
+                self.function_return_types,
+                self.class_field_types,
+                depth,
+            )
+
+            if value_type is None:
+                break
+
+            dict_value_types.append(value_type)
+            depth += 1
+
+        if type_name:
+            for target in node.targets:
+                target_name = self._target_name(target)
+
+                if (
+                    target_name
+                    and target_name not in self.annotated_names
+                ):
+                    self.types.pop(
+                        f"{target_name}[]",
+                        None,
+                    )
+
+                    # 清理原有字典 Value 类型，避免变量重新赋值后残留旧类型
+                    depth = 1
+
+                    while True:
+                        key = f"{target_name}" + "{}" * depth
+
+                        if key not in self.types:
+                            break
+
+                        self.types.pop(key)
+                        depth += 1
+
+                    self._record(target, type_name)
+
+                    if item_type:
+                        self.types[f"{target_name}[]"] = item_type
+
+                    for depth, value_type in enumerate(
+                            dict_value_types,
+                            start=1,
+                    ):
+                        self.types[
+                            f"{target_name}" + "{}" * depth
+                            ] = value_type
+
+        self.visit(node.value)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr):
+        type_name = _infer_expression_type(
+            node.value,
+            self.types,
+            self.function_return_types,
+            self.class_field_types,
+        )
+
+        if type_name:
+            self._record(node.target, type_name)
+
+        self.visit(node.value)
+
+    def visit_For(self, node: ast.For):
+        self.visit(node.iter)
+
+        item_type = _infer_iterable_item_type(
+            node.iter,
+            self.types,
+            self.function_return_types,
+            self.function_return_item_types,
+            self.class_field_types,
+            self.class_field_item_types,
+        )
+
+        if isinstance(node.target, ast.Name):
+            self.types.pop(node.target.id, None)
+            self.types.pop(f"{node.target.id}[]", None)
+
+            if item_type:
+                self._record(node.target, item_type)
+
+        for statement in node.body:
+            self.visit(statement)
+
+        for statement in node.orelse:
+            self.visit(statement)
+
+    def _visit_comprehension(
+        self,
+        node,
+        result_nodes,
+    ):
+        """处理推导式中的生成器变量类型。"""
+
+        original_types = self.types.copy()
+
+        try:
+            for generator in node.generators:
+
+                self.visit(generator.iter)
+
+                item_type = _infer_iterable_item_type(
+                    generator.iter,
+                    self.types,
+                    self.function_return_types,
+                    self.function_return_item_types,
+                    self.class_field_types,
+                    self.class_field_item_types,
+                )
+
+                if isinstance(generator.target, ast.Name):
+                    target_name = generator.target.id
+
+                    self.types.pop(target_name, None)
+                    self.types.pop(
+                        f"{target_name}[]",
+                        None,
+                    )
+
+                    if item_type:
+                        self._record(
+                            generator.target,
+                            item_type,
+                        )
+
+                for condition in generator.ifs:
+                    self.visit(condition)
+
+            for result_node in result_nodes:
+                self.visit(result_node)
+
+        finally:
+            # 推导式变量不应泄漏到外部作用域
+            self.types = original_types
+
+    def visit_ListComp(self, node: ast.ListComp):
+        self._visit_comprehension(
+            node,
+            [node.elt],
+        )
+
+    def visit_SetComp(self, node: ast.SetComp):
+        self._visit_comprehension(
+            node,
+            [node.elt],
+        )
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp):
+        self._visit_comprehension(
+            node,
+            [node.elt],
+        )
+
+    def visit_DictComp(self, node: ast.DictComp):
+        self._visit_comprehension(
+            node,
+            [node.key, node.value],
+        )
+
+    def visit_AsyncFor(self, node: ast.AsyncFor):
+        self.visit_For(node)
+
+    # 不进入嵌套作用域
+    def visit_FunctionDef(self, node):
+        pass
+
+    def visit_AsyncFunctionDef(self, node):
+        pass
+
+    def visit_ClassDef(self, node):
+        pass
+
+
+def _collect_variable_types(
+    nodes: list[ast.stmt],
+    arguments: ast.arguments | None = None,
+    inherited_types: dict[str, str] | None = None,
+    function_return_types: dict[str, str] | None = None,
+    function_return_item_types: dict[str, str] | None = None,
+    class_field_types: dict[str, dict[str, str]] | None = None,
+    class_field_item_types: dict[tuple[str, str], str] | None = None,
+    call_receiver_types: dict[int, str | None] | None = None,
+) -> dict[str, str]:
+    """收集指定作用域中的变量类型。"""
+
+    collector = _VariableTypeCollector(
+        inherited_types,
+        function_return_types,
+        function_return_item_types,
+        class_field_types,
+        class_field_item_types,
+    )
+
+    if arguments is not None:
+        all_arguments = (
+            list(arguments.posonlyargs)
+            + list(arguments.args)
+            + list(arguments.kwonlyargs)
+        )
+
+        if arguments.vararg is not None:
+            all_arguments.append(arguments.vararg)
+
+        if arguments.kwarg is not None:
+            all_arguments.append(arguments.kwarg)
+
+        for argument in all_arguments:
+            # 函数参数覆盖外部同名变量
+            collector.types.pop(argument.arg, None)
+            collector.types.pop(f"{argument.arg}[]", None)
+
+            collector.types.pop(
+                f"{argument.arg}{{}}",
+                None,
+            )
+
+            type_name = _annotation_type_name(
+                argument.annotation
+            )
+
+            if type_name:
+                collector.types[argument.arg] = type_name
+                collector.annotated_names.add(argument.arg)
+
+            item_type = _annotation_element_type_name(
+                argument.annotation
+            )
+
+            if item_type:
+                collector.types[f"{argument.arg}[]"] = item_type
+
+            dict_value_type = _annotation_dict_value_type_name(
+                argument.annotation
+            )
+
+            if dict_value_type:
+                collector.types[
+                    f"{argument.arg}{{}}"
+                ] = dict_value_type
+
+    for node in nodes:
+        collector.visit(node)
+
+    # 将调用接收对象的类型信息传递给外部
+    if call_receiver_types is not None:
+        call_receiver_types.update(
+            collector.call_receiver_types
+        )
+
+    return collector.types
+
+
+
+def _collect_function_return_types(
+    tree: ast.Module,
+    known_return_types: dict[str, str] | None = None,
+    known_return_item_types: dict[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """收集函数返回值注解，并尝试推断简单的未注解返回表达式。"""
+
+    return_candidates = defaultdict(set)
+    item_candidates = defaultdict(set)
+
+    function_nodes = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+
+    for node in function_nodes:
+        return_type = _annotation_type_name(node.returns)
+        if return_type:
+            return_candidates[node.name].add(return_type)
+
+        item_type = _annotation_element_type_name(node.returns)
+        if item_type:
+            item_candidates[node.name].add(item_type)
+
+    annotated_return_types = {
+        name: next(iter(values))
+        for name, values in return_candidates.items()
+        if len(values) == 1
+    }
+
+    annotated_item_types = {
+        name: next(iter(values))
+        for name, values in item_candidates.items()
+        if len(values) == 1
+    }
+
+    available_return_types = dict(known_return_types or {})
+    available_return_types.update(annotated_return_types)
+
+    available_item_types = dict(known_return_item_types or {})
+    available_item_types.update(annotated_item_types)
+
+    class ReturnCollector(ast.NodeVisitor):
+        def __init__(self):
+            self.values = []
+
+        def visit_Return(self, node):
+            if node.value is not None:
+                self.values.append(node.value)
+
+        def visit_FunctionDef(self, node):
+            pass
+
+        def visit_AsyncFunctionDef(self, node):
+            pass
+
+        def visit_ClassDef(self, node):
+            pass
+
+    for function_node in function_nodes:
+        # 已有明确返回注解时，不覆盖注解结果。
+        if _annotation_type_name(function_node.returns):
+            continue
+
+        local_types = _collect_variable_types(
+            function_node.body,
+            function_node.args,
+            function_return_types=available_return_types,
+            function_return_item_types=available_item_types,
+        )
+
+        return_collector = ReturnCollector()
+        for statement in function_node.body:
+            return_collector.visit(statement)
+
+        inferred_types = set()
+        inferred_item_types = set()
+
+        for return_node in return_collector.values:
+            inferred_type = _infer_expression_type(
+                return_node,
+                local_types,
+                available_return_types,
+            )
+
+            if inferred_type:
+                inferred_types.add(inferred_type)
+
+            inferred_item_type = _infer_iterable_item_type(
+                return_node,
+                local_types,
+                available_return_types,
+                available_item_types,
+            )
+
+            if inferred_item_type:
+                inferred_item_types.add(inferred_item_type)
+
+        if len(inferred_types) == 1:
+            return_candidates[function_node.name].add(
+                next(iter(inferred_types))
+            )
+
+        if len(inferred_item_types) == 1:
+            item_candidates[function_node.name].add(
+                next(iter(inferred_item_types))
+            )
+
+    return_types = {
+        name: next(iter(values))
+        for name, values in return_candidates.items()
+        if len(values) == 1
+    }
+
+    return_item_types = {
+        name: next(iter(values))
+        for name, values in item_candidates.items()
+        if len(values) == 1
+    }
+
+    return return_types, return_item_types
+
+
+def _merge_unique_type_maps(
+    maps: list[dict[str, str]],
+) -> dict[str, str]:
+    """只保留跨文件没有类型冲突的函数返回类型。"""
+
+    candidates = defaultdict(set)
+
+    for mapping in maps:
+        for name, type_name in mapping.items():
+            candidates[name].add(type_name)
+
+    return {
+        name: next(iter(values))
+        for name, values in candidates.items()
+        if len(values) == 1
+    }
+
+
+def _build_file_function_return_types(
+    relative_path: str,
+    import_info: dict,
+    root: Path,
+    return_types_by_file: dict[str, dict[str, str]],
+    global_return_types: dict[str, str],
+) -> dict[str, str]:
+    """合并当前文件、本地导入函数及模块别名对应的返回类型。"""
+
+    result = dict(global_return_types)
+    result.update(return_types_by_file.get(relative_path, {}))
+
+    # from package.module import function as alias
+    for local_name, (base_module, original_name) in (
+        import_info["symbol_aliases"].items()
+    ):
+        target_file = module_file(root, base_module)
+
+        target_types = return_types_by_file.get(
+            target_file or "",
+            {},
+        )
+
+        return_type = target_types.get(
+            original_name,
+            global_return_types.get(original_name),
+        )
+
+        if return_type:
+            result[local_name] = return_type
+
+    # import package.module as alias
+    module_targets = dict(import_info["module_aliases"])
+
+    for imported_path in import_info["imported_module_paths"]:
+        module_targets.setdefault(imported_path, imported_path)
+
+    for local_module, target_module in module_targets.items():
+        target_file = module_file(root, target_module)
+
+        if target_file is None:
+            continue
+
+        target_types = return_types_by_file.get(
+            target_file,
+            {},
+        )
+
+        for function_name, return_type in target_types.items():
+            result[f"{local_module}.{function_name}"] = return_type
+
+    return result
+
+
+def _build_file_function_return_item_types(
+    relative_path: str,
+    import_info: dict,
+    root: Path,
+    item_types_by_file: dict[str, dict[str, str]],
+    global_item_types: dict[str, str],
+) -> dict[str, str]:
+    """合并当前文件及导入函数的容器元素返回类型。"""
+
+    result = dict(global_item_types)
+    result.update(item_types_by_file.get(relative_path, {}))
+
+    for local_name, (base_module, original_name) in (
+        import_info["symbol_aliases"].items()
+    ):
+        target_file = module_file(root, base_module)
+
+        target_types = item_types_by_file.get(
+            target_file or "",
+            {},
+        )
+
+        item_type = target_types.get(
+            original_name,
+            global_item_types.get(original_name),
+        )
+
+        if item_type:
+            result[local_name] = item_type
+
+    module_targets = dict(import_info["module_aliases"])
+
+    for imported_path in import_info["imported_module_paths"]:
+        module_targets.setdefault(imported_path, imported_path)
+
+    for local_module, target_module in module_targets.items():
+        target_file = module_file(root, target_module)
+
+        if target_file is None:
+            continue
+
+        target_types = item_types_by_file.get(target_file, {})
+
+        for function_name, item_type in target_types.items():
+            result[f"{local_module}.{function_name}"] = item_type
+
+    return result
+
+
+
+def _collect_class_field_types(
+    tree: ast.Module,
+) -> tuple[
+    dict[str, dict[str, str]],
+    dict[tuple[str, str], str],
+]:
+    """收集类字段的类型注解及容器元素类型。"""
+
+    field_candidates = defaultdict(set)
+    item_candidates = defaultdict(set)
+
+    for class_node in (
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+    ):
+        class_name = class_node.name
+
+        for statement in class_node.body:
+            if isinstance(statement, ast.AnnAssign):
+                if isinstance(statement.target, ast.Name):
+                    field_name = statement.target.id
+                    field_type = _annotation_type_name(
+                        statement.annotation
+                    )
+                    item_type = _annotation_element_type_name(
+                        statement.annotation
+                    )
+
+                    if field_type:
+                        field_candidates[
+                            (class_name, field_name)
+                        ].add(field_type)
+
+                    if item_type:
+                        item_candidates[
+                            (class_name, field_name)
+                        ].add(item_type)
+
+            if isinstance(
+                statement,
+                (ast.FunctionDef, ast.AsyncFunctionDef),
+            ):
+                for child in ast.walk(statement):
+                    if not isinstance(child, ast.AnnAssign):
+                        continue
+
+                    if not isinstance(child.target, ast.Attribute):
+                        continue
+
+                    target_name = get_call_name(child.target)
+                    if not target_name or not target_name.startswith("self."):
+                        continue
+
+                    field_name = target_name.split(".", 1)[1]
+                    field_type = _annotation_type_name(
+                        child.annotation
+                    )
+                    item_type = _annotation_element_type_name(
+                        child.annotation
+                    )
+
+                    if field_type:
+                        field_candidates[
+                            (class_name, field_name)
+                        ].add(field_type)
+
+                    if item_type:
+                        item_candidates[
+                            (class_name, field_name)
+                        ].add(item_type)
+
+    fields_by_class = defaultdict(dict)
+
+    for (class_name, field_name), values in field_candidates.items():
+        if len(values) == 1:
+            fields_by_class[class_name][field_name] = next(
+                iter(values)
+            )
+
+    field_item_types = {
+        key: next(iter(values))
+        for key, values in item_candidates.items()
+        if len(values) == 1
+    }
+
+    return dict(fields_by_class), field_item_types
+
+
+def _merge_class_field_types(
+    maps: list[dict[str, dict[str, str]]],
+) -> dict[str, dict[str, str]]:
+    """合并类字段类型，只保留没有冲突的字段。"""
+
+    candidates = defaultdict(lambda: defaultdict(set))
+
+    for mapping in maps:
+        for class_name, fields in mapping.items():
+            for field_name, type_name in fields.items():
+                candidates[class_name][field_name].add(type_name)
+
+    result = {}
+
+    for class_name, fields in candidates.items():
+        merged_fields = {
+            field_name: next(iter(values))
+            for field_name, values in fields.items()
+            if len(values) == 1
+        }
+
+        if merged_fields:
+            result[class_name] = merged_fields
+
+    return result
+
+
+def _merge_class_field_item_types(
+    maps: list[dict[tuple[str, str], str]],
+) -> dict[tuple[str, str], str]:
+    """合并类字段的容器元素类型，只保留没有冲突的字段。"""
+
+    candidates = defaultdict(set)
+
+    for mapping in maps:
+        for key, type_name in mapping.items():
+            candidates[key].add(type_name)
+
+    return {
+        key: next(iter(values))
+        for key, values in candidates.items()
+        if len(values) == 1
+    }
+
+
+BUILTIN_METHODS = {
+    "list": {
+        "append", "extend", "insert", "remove",
+        "pop", "clear", "index", "count",
+        "sort", "reverse", "copy",
+    },
+
+    "dict": {
+        "get", "keys", "values", "items",
+        "update", "pop", "popitem",
+        "setdefault", "clear", "copy",
+    },
+
+    "set": {
+        "add", "clear", "copy", "difference",
+        "discard", "intersection", "issubset",
+        "issuperset", "pop", "remove",
+        "union", "update",
+    },
+
+    "tuple": {
+        "count", "index",
+    },
+
+    "str": {
+        "capitalize", "casefold", "center",
+        "count", "endswith", "find", "format",
+        "index", "isalnum", "isalpha",
+        "isdigit", "islower", "isupper", "isspace",
+        "join", "lower", "lstrip", "replace",
+        "rfind", "rsplit", "rstrip", "split",
+        "splitlines", "startswith", "strip",
+        "title", "upper", "partition",
+        "rpartition", "removeprefix",
+        "removesuffix", "encode",
+        "expandtabs", "zfill",
+    },
+
+    "bytes": {
+        "capitalize", "center", "count",
+        "decode", "endswith", "find",
+        "index", "join", "lower",
+        "replace", "split", "splitlines",
+        "startswith", "strip", "upper",
+    },
+
+    "bytearray": {
+        "append", "extend", "insert",
+        "pop", "remove", "clear",
+        "copy", "decode", "reverse",
+    },
+
+    "int": {
+        "bit_length", "to_bytes",
+    },
+
+    "float": {
+        "as_integer_ratio", "is_integer",
+    },
+}
+
+
+def module_name_from_path(relative_path: str) -> str:
+    """根据文件路径生成 Python 模块名称。"""
+
+    parts = list(Path(relative_path).with_suffix("").parts)
+
+    if parts and parts[-1] == "__init__":
+        parts.pop()
+
+    return ".".join(parts)
+
+
+def module_file(
+    root: Path,
+    module_name: str,
+) -> str | None:
+    """查找项目模块对应的 Python 文件。"""
+
+    if not module_name:
+        return None
+
+    module_path = root.joinpath(
+        *module_name.split(".")
+    )
+
+    # 1. 查找普通 Python 包
+    package_init = module_path / "__init__.py"
+
+    if package_init.is_file():
+        return package_init.relative_to(root).as_posix()
+
+    # 2. 查找类型存根包
+    package_stub = module_path / "__init__.pyi"
+
+    if package_stub.is_file():
+        return package_stub.relative_to(root).as_posix()
+
+    # 3. 查找普通 Python 模块
+    python_file = module_path.with_suffix(".py")
+
+    if python_file.is_file():
+        return python_file.relative_to(root).as_posix()
+
+    # 4. 查找类型存根模块
+    stub_file = module_path.with_suffix(".pyi")
+
+    if stub_file.is_file():
+        return stub_file.relative_to(root).as_posix()
+
+    return None
+
+
+def resolve_import_base(
+    node: ast.ImportFrom,
+    relative_path: str,
+) -> str:
+    """解析绝对导入和相对导入的模块路径。"""
+
+    if node.level == 0:
+        return node.module or ""
+
+    current_module = module_name_from_path(
+        relative_path
+    )
+
+    if Path(relative_path).name in {
+        "__init__.py",
+        "__init__.pyi",
+    }:
+        package = current_module
+    else:
+        package = current_module.rpartition(".")[0]
+
+    if not package:
+        return node.module or ""
+
+    relative_name = (
+        "." * node.level + (node.module or "")
+    )
+
+    try:
+        return resolve_name(
+            relative_name,
+            package,
+        )
+    except (ImportError, ValueError):
+        return ""
+
+
+
+def _empty_import_info() -> dict:
+    """创建空的导入信息。"""
+
+    return {
+        "module_aliases": {},
+        "symbol_aliases": {},
+        "imported_module_paths": set(),
+    }
+
+
+class _ImportCollector(ast.NodeVisitor):
+    """收集当前作用域内的 import 语句。"""
+
+    def __init__(
+        self,
+        relative_path: str,
+        root: Path,
+    ):
+        self.relative_path = relative_path
+        self.root = root
+        self.info = _empty_import_info()
+
+    def visit_Import(self, node: ast.Import):
+        for alias in node.names:
+
+            if alias.asname:
+                self.info["module_aliases"][alias.asname] = (
+                    alias.name
+                )
+            else:
+                self.info["imported_module_paths"].add(
+                    alias.name
+                )
+
+                root_name = alias.name.split(".")[0]
+
+                self.info["module_aliases"][root_name] = (
+                    root_name
+                )
+
+    def visit_ImportFrom(self, node: ast.ImportFrom):
+
+        base_module = resolve_import_base(
+            node,
+            self.relative_path,
+        )
+
+        for alias in node.names:
+
+            if alias.name == "*":
+                continue
+
+            local_name = alias.asname or alias.name
+
+            target_module = (
+                f"{base_module}.{alias.name}"
+                if base_module
+                else alias.name
+            )
+
+            if module_file(self.root, target_module):
+
+                self.info["module_aliases"][local_name] = (
+                    target_module
+                )
+
+            else:
+
+                self.info["symbol_aliases"][local_name] = (
+                    base_module,
+                    alias.name,
+                )
+
+    # 不进入嵌套函数和类，避免混淆不同作用域的导入
+    def visit_FunctionDef(self, node):
+        pass
+
+    def visit_AsyncFunctionDef(self, node):
+        pass
+
+    def visit_ClassDef(self, node):
+        pass
+
+
+def _collect_import_info_from_nodes(
+    nodes: list[ast.stmt],
+    relative_path: str,
+    root: Path,
+) -> dict:
+    """从指定语句列表中收集当前作用域的导入信息。"""
+
+    collector = _ImportCollector(
+        relative_path,
+        root,
+    )
+
+    for node in nodes:
+        collector.visit(node)
+
+    return collector.info
+
+
+def collect_import_info(
+    tree: ast.Module,
+    relative_path: str,
+    root: Path,
+) -> dict:
+    """提取模块级导入关系。"""
+
+    return _collect_import_info_from_nodes(
+        tree.body,
+        relative_path,
+        root,
+    )
+
+
+def collect_scoped_import_info(
+    tree: ast.Module,
+    relative_path: str,
+    root: Path,
+) -> dict:
+    """分别提取各个函数作用域中的导入关系。"""
+
+    scoped_imports = {}
+
+    def visit_nested_definitions(
+        node: ast.AST,
+        scope: list[str],
+    ):
+
+        if isinstance(
+            node,
+            (ast.FunctionDef, ast.AsyncFunctionDef),
+        ):
+            qualified_name = ".".join(
+                scope + [node.name]
+            )
+
+            scoped_imports[qualified_name] = (
+                _collect_import_info_from_nodes(
+                    node.body,
+                    relative_path,
+                    root,
+                )
+            )
+
+            nested_scope = scope + [node.name]
+
+            for statement in node.body:
+                visit_nested_definitions(
+                    statement,
+                    nested_scope,
+                )
+
+            return
+
+        if isinstance(node, ast.ClassDef):
+
+            nested_scope = scope + [node.name]
+
+            for statement in node.body:
+                visit_nested_definitions(
+                    statement,
+                    nested_scope,
+                )
+
+            return
+
+        for child in ast.iter_child_nodes(node):
+            visit_nested_definitions(
+                child,
+                scope,
+            )
+
+    for statement in tree.body:
+        visit_nested_definitions(
+            statement,
+            [],
+        )
+
+    return scoped_imports
+
+
+def get_call_import_info(
+    file_import_info: dict | None,
+    call: dict,
+) -> dict:
+    """合并模块级和当前函数作用域的导入信息。"""
+
+    if file_import_info is None:
+        return _empty_import_info()
+
+    merged = {
+        "module_aliases": dict(
+            file_import_info["module_aliases"]
+        ),
+        "symbol_aliases": dict(
+            file_import_info["symbol_aliases"]
+        ),
+        "imported_module_paths": set(
+            file_import_info["imported_module_paths"]
+        ),
+    }
+
+    scoped_imports = file_import_info.get(
+        "scoped_imports",
+        {},
+    )
+
+    # 从外层函数到内层函数依次合并
+    for scope_name in call.get(
+        "caller_function_scopes",
+        [],
+    ):
+
+        local_info = scoped_imports.get(scope_name)
+
+        if local_info is None:
+            continue
+
+        for name, target in local_info[
+            "module_aliases"
+        ].items():
+
+            merged["symbol_aliases"].pop(
+                name,
+                None,
+            )
+
+            merged["module_aliases"][name] = target
+
+        for name, target in local_info[
+            "symbol_aliases"
+        ].items():
+
+            merged["module_aliases"].pop(
+                name,
+                None,
+            )
+
+            merged["symbol_aliases"][name] = target
+
+        merged["imported_module_paths"].update(
+            local_info["imported_module_paths"]
+        )
+
+    return merged
+
+
+
+class CallCollector(ast.NodeVisitor):
+    """提取函数体中的函数调用。"""
+
+    def __init__(self):
+        self.calls = []
+
+    def visit_Call(self, node: ast.Call):
+        call_name = get_call_name(node.func)
+
+        if call_name:
+            receiver = (
+                node.func.value
+                if isinstance(node.func, ast.Attribute)
+                else None
+            )
+
+            self.calls.append({
+                "call_name": call_name,
+
+                # 记录调用是否属于对象属性方法调用
+                "is_attribute_call": isinstance(
+                    node.func,
+                    ast.Attribute,
+                ),
+
+                "target_name": call_name.split(".")[-1],
+                # 保留根名称，兼容原有的 import 和类属性解析。
+                "receiver_name": (
+                    get_root_name(receiver)
+                    if receiver is not None
+                    else None
+                ),
+                # 完整接收者路径用于识别 self.items.append() 等调用。
+                "receiver_path": (
+                    get_call_name(receiver)
+                    if receiver is not None
+                    else None
+                ),
+                # 临时保存 AST 节点，后续结合当前作用域推断接收者类型。
+                "_receiver_node": receiver,
+                "lineno": node.lineno,
+                "_call_node": node,
+            })
+
+        self.generic_visit(node)
+
+    def visit_FunctionDef(self, node):
+        pass
+
+    def visit_AsyncFunctionDef(self, node):
+        pass
+
+    def visit_ClassDef(self, node):
+        pass
+
+
+class DefinitionCollector(ast.NodeVisitor):
+    """提取函数、类及其调用关系。"""
+
+    def __init__(
+        self,
+        relative_path: str,
+        module_variable_types: dict[str, str] | None = None,
+        function_return_types: dict[str, str] | None = None,
+        function_return_item_types: dict[str, str] | None = None,
+        class_field_types: dict[str, dict[str, str]] | None = None,
+        class_field_item_types: dict[tuple[str, str], str] | None = None,
+    ):
+        self.relative_path = relative_path
+        self.module_variable_types = dict(
+            module_variable_types or {}
+        )
+        self.function_return_types = dict(
+            function_return_types or {}
+        )
+        self.function_return_item_types = dict(
+            function_return_item_types or {}
+        )
+        self.class_field_types = dict(class_field_types or {})
+        self.class_field_item_types = dict(
+            class_field_item_types or {}
+        )
+
+        self.definitions = []
+        self.call_sites = []
+
+        self.scope = []
+        self.class_stack = []
+        self.class_instance_type_scopes = []
+
+        # 当前函数的嵌套作用域
+        self.function_scope_stack = []
+
+        # 保存外层到内层作用域的变量类型信息
+        self.variable_type_scopes = []
+
+    def visit_ClassDef(self, node: ast.ClassDef):
+        qualified_name = ".".join(
+            self.scope + [node.name]
+        )
+
+        self.definitions.append({
+            "kind": "class",
+            "name": node.name,
+            "qualified_name": qualified_name,
+            "file": self.relative_path,
+            "lineno": node.lineno,
+            "end_lineno": node.end_lineno,
+            "base_names": [
+                get_call_name(base)
+                for base in node.bases
+                if get_call_name(base)
+            ],
+        })
+
+        # 预先收集类中 self.xxx / cls.xxx 的赋值类型。
+        # 这样其他实例方法也能使用 __init__ 中建立的属性类型。
+        class_instance_types = {}
+
+        for statement in node.body:
+            if isinstance(
+                statement,
+                (ast.FunctionDef, ast.AsyncFunctionDef),
+            ):
+                method_types = _collect_variable_types(
+                    statement.body,
+                    statement.args,
+                    class_instance_types,
+                    self.function_return_types,
+                    self.function_return_item_types,
+                    self.class_field_types,
+                    self.class_field_item_types,
+                )
+
+                for name, type_name in method_types.items():
+                    if name.startswith(("self.", "cls.")):
+                        class_instance_types[name] = type_name
+
+        self.scope.append(node.name)
+        self.class_stack.append(node.name)
+        self.class_instance_type_scopes.append(
+            class_instance_types
+        )
+
+        for statement in node.body:
+            self.visit(statement)
+
+        self.class_instance_type_scopes.pop()
+        self.class_stack.pop()
+        self.scope.pop()
+
+    def _visit_function(self, node):
+        qualified_name = ".".join(
+            self.scope + [node.name]
+        )
+
+        current_class = (
+            self.class_stack[-1]
+            if (
+                    self.class_stack
+                    and self.scope
+                    and self.scope[-1] == self.class_stack[-1]
+            )
+            else None
+        )
+
+        self.definitions.append({
+            "kind": "function",
+            "name": node.name,
+            "qualified_name": qualified_name,
+            "file": self.relative_path,
+            "lineno": node.lineno,
+            "end_lineno": node.end_lineno,
+            "parent_class": current_class,
+            "is_async": isinstance(
+                node,
+                ast.AsyncFunctionDef,
+            ),
+        })
+
+        # 合并模块、外层函数和当前类的实例属性类型
+        merged_types = dict(self.module_variable_types)
+
+        for outer_types in self.variable_type_scopes:
+            merged_types.update(outer_types)
+
+        if self.class_instance_type_scopes:
+            merged_types.update(
+                self.class_instance_type_scopes[-1]
+            )
+
+        if current_class:
+            merged_types.setdefault("self", current_class)
+            merged_types.setdefault("cls", current_class)
+
+        # 保存当前函数中每个调用对应的接收对象类型
+        call_receiver_types = {}
+
+        merged_types = _collect_variable_types(
+            node.body,
+            node.args,
+            merged_types,
+            self.function_return_types,
+            self.function_return_item_types,
+            self.class_field_types,
+            self.class_field_item_types,
+            call_receiver_types=call_receiver_types,
+        )
+
+
+
+        # 参数处理会清除同名外层变量，因此在这里补充实例类型。
+        if current_class:
+            merged_types.setdefault("self", current_class)
+            merged_types.setdefault("cls", current_class)
+
+        self.function_scope_stack.append(
+            qualified_name
+        )
+
+        self.variable_type_scopes.append(
+            merged_types
+        )
+
+        collector = CallCollector()
+
+        for statement in node.body:
+            collector.visit(statement)
+
+        for call in collector.calls:
+            call_data = dict(call)
+            receiver_node = call_data.pop(
+                "_receiver_node",
+                None,
+            )
+
+            call_node = call_data.pop(
+                "_call_node",
+                None,
+            )
+
+            # 优先使用 AST 遍历过程中记录的类型
+            receiver_type = (
+                call_receiver_types.get(id(call_node))
+                if call_node is not None
+                else None
+            )
+
+            # 如果没有记录到，再使用原来的方式推断
+            if receiver_type is None:
+                receiver_type = _infer_expression_type(
+                    receiver_node,
+                    merged_types,
+                    self.function_return_types,
+                    self.class_field_types,
+                )
+
+            if receiver_type is None:
+                receiver_type = merged_types.get(
+                    call_data.get("receiver_path")
+                )
+
+            if receiver_type is None:
+                receiver_type = merged_types.get(
+                    call_data.get("receiver_name")
+                )
+
+            call_data["receiver_type"] = receiver_type
+
+            self.call_sites.append({
+                **call_data,
+                "caller_file": self.relative_path,
+                "caller_name": node.name,
+                "caller_class": current_class,
+                "caller_qualified_name": qualified_name,
+                "caller_function_scopes": list(
+                    self.function_scope_stack
+                ),
+                "caller_variable_types": dict(
+                    merged_types
+                ),
+            })
+
+        # 继续分析嵌套函数
+        self.scope.append(node.name)
+
+        for statement in node.body:
+            self.visit(statement)
+
+        self.scope.pop()
+
+        self.variable_type_scopes.pop()
+        self.function_scope_stack.pop()
+
+    def visit_FunctionDef(self, node):
+        self._visit_function(node)
+
+    def visit_AsyncFunctionDef(self, node):
+        self._visit_function(node)
+
+
+def resolve_module_path(
+    prefix: str,
+    import_info: dict,
+    root: Path,
+) -> str | None:
+    """根据 import 信息解析调用前缀对应的模块。"""
+
+    module_aliases = import_info["module_aliases"]
+
+    imported_paths = import_info[
+        "imported_module_paths"
+    ]
+
+    if prefix in module_aliases:
+        return module_aliases[prefix]
+
+    if prefix in imported_paths:
+        return prefix
+
+    # 处理完整模块路径调用
+    for imported_path in imported_paths:
+
+        if prefix.startswith(imported_path + "."):
+
+            if module_file(root, prefix):
+                return prefix
+
+    return None
+
+KNOWN_EXTERNAL_TYPE_NAMES = {
+    "Path",
+    "PurePath",
+    "PosixPath",
+    "WindowsPath",
+    "Pattern",
+    "Match",
+    "Session",
+    "AsyncSession",
+    "Query",
+}
+
+
+def _resolve_class_type(
+    type_name: str | None,
+    call: dict,
+    definitions_by_name: dict,
+    import_info: dict,
+    root: Path,
+) -> tuple[list[dict], bool]:
+    """
+    根据变量类型查找项目内的类定义。
+
+    返回值第二项表示该类型是否来自外部依赖。
+    """
+
+    if not type_name:
+        return [], False
+
+    short_name = type_name.rsplit(".", 1)[-1]
+
+    # 处理 models.User 这类模块限定类型
+    if "." in type_name:
+        prefix = type_name.rsplit(".", 1)[0]
+        target_module = resolve_module_path(
+            prefix,
+            import_info,
+            root,
+        )
+
+        if target_module:
+            target_file = module_file(root, target_module)
+
+            if target_file is None:
+                return [], True
+
+            candidates = [
+                item
+                for item in definitions_by_name[short_name]
+                if (
+                    item["kind"] == "class"
+                    and item["file"] == target_file
+                )
+            ]
+
+            if candidates:
+                return candidates, False
+
+    # 处理 from xxx import User
+    symbol_alias = import_info["symbol_aliases"].get(
+        type_name
+    )
+
+    if symbol_alias:
+        base_module, original_name = symbol_alias
+        target_file = module_file(root, base_module)
+
+        if target_file is None:
+            return [], True
+
+        candidates = [
+            item
+            for item in definitions_by_name[original_name]
+            if (
+                item["kind"] == "class"
+                and item["file"] == target_file
+            )
+        ]
+
+        if not candidates:
+            # 兼容通过包 __init__.py 重新导出的类
+            candidates = [
+                item
+                for item in definitions_by_name[original_name]
+                if item["kind"] == "class"
+            ]
+
+        return candidates, False
+
+    # 当前文件中定义的类
+    local_candidates = [
+        item
+        for item in definitions_by_name[short_name]
+        if (
+            item["kind"] == "class"
+            and item["file"] == call["caller_file"]
+        )
+    ]
+
+    if local_candidates:
+        return local_candidates, False
+
+    # 只有全项目存在唯一同名类时才进行兜底匹配
+    all_candidates = [
+        item
+        for item in definitions_by_name[short_name]
+        if item["kind"] == "class"
+    ]
+
+    if len(all_candidates) == 1:
+        return all_candidates, False
+
+    if len(all_candidates) > 1:
+        return [], False
+
+    # 识别已知的外部类型
+    if short_name in KNOWN_EXTERNAL_TYPE_NAMES:
+        return [], True
+
+    return [], False
+
+
+def _class_has_external_base(
+    class_definition: dict,
+    definitions_by_name: dict,
+    visited: set[tuple[str, str]] | None = None,
+) -> bool:
+    """
+    判断类是否直接或间接继承了项目外部的基类。
+
+    如果基类名称在项目中找不到对应类定义，则按外部基类处理。
+    """
+
+    if visited is None:
+        visited = set()
+
+    identity = (
+        class_definition["file"],
+        class_definition["qualified_name"],
+    )
+
+    if identity in visited:
+        return False
+
+    visited.add(identity)
+
+    for base_name in class_definition.get("base_names", []):
+        short_name = base_name.rsplit(".", 1)[-1]
+
+        project_bases = [
+            item
+            for item in definitions_by_name.get(short_name, [])
+            if item["kind"] == "class"
+        ]
+
+        if not project_bases:
+            return True
+
+        if any(
+            _class_has_external_base(
+                base_definition,
+                definitions_by_name,
+                visited,
+            )
+            for base_definition in project_bases
+        ):
+            return True
+
+    return False
+
+
+def _find_inherited_methods(
+    class_definition: dict,
+    method_name: str,
+    definitions_by_name: dict,
+    visited: set[tuple[str, str]] | None = None,
+) -> list[dict]:
+    """沿项目内继承关系查找父类中定义的方法。"""
+
+    if visited is None:
+        visited = set()
+
+    identity = (
+        class_definition["file"],
+        class_definition["qualified_name"],
+    )
+
+    if identity in visited:
+        return []
+
+    visited.add(identity)
+
+    for base_name in class_definition.get("base_names", []):
+        short_name = base_name.rsplit(".", 1)[-1]
+
+        base_candidates = [
+            item
+            for item in definitions_by_name.get(short_name, [])
+            if item["kind"] == "class"
+        ]
+
+        # 同名基类优先选择当前文件中的定义。
+        same_file_candidates = [
+            item
+            for item in base_candidates
+            if item["file"] == class_definition["file"]
+        ]
+
+        if len(same_file_candidates) == 1:
+            base_candidates = same_file_candidates
+        elif len(base_candidates) != 1:
+            continue
+
+        for base_definition in base_candidates:
+            methods = [
+                item
+                for item in definitions_by_name.get(method_name, [])
+                if (
+                    item["kind"] == "function"
+                    and item["file"] == base_definition["file"]
+                    and item.get("parent_class")
+                    == base_definition["name"]
+                )
+            ]
+
+            if methods:
+                return methods
+
+            inherited = _find_inherited_methods(
+                base_definition,
+                method_name,
+                definitions_by_name,
+                visited,
+            )
+
+            if inherited:
+                return inherited
+
+    return []
+
+
+def resolve_call_targets(
+    call: dict,
+    definitions_by_name: dict,
+    import_info: dict,
+    root: Path,
+) -> tuple[list[dict], str]:
+    """根据导入关系、变量类型和作用域解析调用目标。"""
+
+    call_name = call["call_name"]
+    target_name = call["target_name"]
+
+    # SQLAlchemy Session 工厂调用
+    if call_name in KNOWN_SESSION_FACTORIES:
+        return [], "external_factory"
+
+    # 1. 处理属性调用
+    is_attribute_call = call.get(
+        "is_attribute_call",
+        "." in call_name,
+    )
+
+    if is_attribute_call:
+
+        # 处理接收对象是复杂表达式的调用
+        # 例如 text[:1].isupper() 和 "\n".join(lines)
+        if "." not in call_name:
+
+            receiver_type = call.get("receiver_type")
+
+            variable_types = call.get(
+                "caller_variable_types",
+                {},
+            )
+
+            if receiver_type is None:
+                receiver_type = variable_types.get(
+                    call.get("receiver_path")
+                )
+
+            if receiver_type is None:
+                receiver_type = variable_types.get(
+                    call.get("receiver_name")
+                )
+
+            # 优先识别 Python 内置类型的方法
+            if (
+                    receiver_type in BUILTIN_METHODS
+                    and target_name in BUILTIN_METHODS[receiver_type]
+            ):
+                return [], "builtin_method"
+
+            # 再识别其他已知标准库对象的方法
+            if (receiver_type, target_name) in CALL_RETURN_TYPES:
+                return [], "external_instance_method"
+
+            return [], "unresolved_attribute_call"
+
+        prefix = call_name.rsplit(".", 1)[0]
+        receiver_name = call.get("receiver_name")
+
+        # self.xxx() 和 cls.xxx()，同时检查项目内父类和外部父类。
+        if prefix in {"self", "cls"}:
+            caller_class = call.get("caller_class")
+
+            if caller_class:
+                class_candidates = [
+                    item
+                    for item in definitions_by_name.get(
+                        caller_class, []
+                    )
+                    if (
+                        item["kind"] == "class"
+                        and item["file"] == call["caller_file"]
+                    )
+                ]
+
+                candidates = [
+                    item
+                    for item in definitions_by_name.get(
+                        target_name, []
+                    )
+                    if (
+                        item["kind"] == "function"
+                        and item["file"] == call["caller_file"]
+                        and item.get("parent_class") == caller_class
+                    )
+                ]
+
+                if candidates:
+                    return candidates, "same_class_method"
+
+                inherited_candidates = []
+
+                for class_definition in class_candidates:
+                    inherited_candidates.extend(
+                        _find_inherited_methods(
+                            class_definition,
+                            target_name,
+                            definitions_by_name,
+                        )
+                    )
+
+                if inherited_candidates:
+                    return inherited_candidates, "inherited_method"
+
+                if any(
+                    _class_has_external_base(
+                        class_definition,
+                        definitions_by_name,
+                    )
+                    for class_definition in class_candidates
+                ):
+                    return [], "external_instance_method"
+
+                return [], "unresolved_instance_method"
+
+        # 2. 根据变量类型解析实例方法
+        variable_types = call.get(
+            "caller_variable_types",
+            {},
+        )
+
+        receiver_type = call.get("receiver_type")
+
+        if receiver_type is None:
+            receiver_type = variable_types.get(
+                call.get("receiver_path")
+            )
+
+        if receiver_type is None:
+            receiver_type = variable_types.get(
+                receiver_name
+            )
+
+        # 优先识别 Python 内置类型的方法
+        if receiver_type in BUILTIN_METHODS:
+            if target_name in BUILTIN_METHODS[receiver_type]:
+                return [], "builtin_method"
+
+        # 再识别其他已知标准库对象的方法
+        if (receiver_type, target_name) in CALL_RETURN_TYPES:
+            return [], "external_instance_method"
+
+        if receiver_type:
+            class_candidates, is_external = _resolve_class_type(
+                receiver_type,
+                call,
+                definitions_by_name,
+                import_info,
+                root,
+            )
+
+            if class_candidates:
+                # TypedDict 本质上是字典结构
+                is_typed_dict = any(
+                    any(
+                        base.rsplit(".", 1)[-1] == "TypedDict"
+                        for base in class_definition.get(
+                            "base_names", []
+                        )
+                    )
+                    for class_definition in class_candidates
+                )
+
+                if (
+                    is_typed_dict
+                    and target_name in BUILTIN_METHODS["dict"]
+                ):
+                    return [], "builtin_method"
+
+                method_candidates = []
+
+                for class_definition in class_candidates:
+                    method_candidates.extend([
+                        item
+                        for item in definitions_by_name[target_name]
+                        if (
+                            item["kind"] == "function"
+                            and item["file"] == class_definition["file"]
+                            and item.get("parent_class")
+                            == class_definition["name"]
+                        )
+                    ])
+
+                if method_candidates:
+                    return method_candidates, "instance_method"
+
+                # 查找项目内父类继承的方法
+                inherited_candidates = []
+
+                for class_definition in class_candidates:
+                    inherited_candidates.extend(
+                        _find_inherited_methods(
+                            class_definition,
+                            target_name,
+                            definitions_by_name,
+                        )
+                    )
+
+                if inherited_candidates:
+                    return inherited_candidates, "inherited_method"
+
+                # 判断是否继承外部框架基类
+                if any(
+                    _class_has_external_base(
+                        class_definition,
+                        definitions_by_name,
+                    )
+                    for class_definition in class_candidates
+                ):
+                    return [], "external_instance_method"
+
+                return [], "unresolved_instance_method"
+
+            if is_external:
+                return [], "external_instance_method"
+
+        # 3. from external_module import object 后的对象方法
+        if receiver_name in import_info["symbol_aliases"]:
+            base_module, _ = import_info["symbol_aliases"][
+                receiver_name
+            ]
+
+            if module_file(root, base_module) is None:
+                return [], "external_import_method"
+
+        # 4. 模块别名调用，例如 helper.run()
+        target_module = resolve_module_path(
+            prefix,
+            import_info,
+            root,
+        )
+
+        if target_module:
+
+            target_file = module_file(
+                root,
+                target_module,
+            )
+
+            if target_file is None:
+                return [], "external_module"
+
+            candidates = [
+                item
+                for item in definitions_by_name[target_name]
+                if item["file"] == target_file
+            ]
+
+            if candidates:
+                return candidates, "imported_module"
+
+            return [], "project_module_no_matching_definition"
+
+        # 5. 类属性调用，例如 Model.column.asc()
+        # 支持跨文件导入的项目类。
+
+        class_candidates, is_external = _resolve_class_type(
+            receiver_name,
+            call,
+            definitions_by_name,
+            import_info,
+            root,
+        )
+
+        if class_candidates:
+
+            # 优先检查项目类自身定义的方法
+            class_methods = []
+
+            for class_definition in class_candidates:
+                class_methods.extend([
+                    item
+                    for item in definitions_by_name[target_name]
+                    if (
+                            item["kind"] == "function"
+                            and item["file"] == class_definition["file"]
+                            and item.get("parent_class")
+                            == class_definition["name"]
+                    )
+                ])
+
+            if class_methods:
+                return class_methods, "class_method"
+
+            # 判断项目类是否继承外部框架基类
+            if any(
+                    _class_has_external_base(
+                        class_definition,
+                        definitions_by_name,
+                    )
+                    for class_definition in class_candidates
+            ):
+                return [], "external_class_attribute_call"
+
+            return [], "unresolved_class_attribute_call"
+
+        if is_external:
+            return [], "external_class_attribute_call"
+
+        return [], "unresolved_attribute_call"
+
+    # 6. 处理 from module import function / Class
+    symbol_aliases = import_info["symbol_aliases"]
+
+    if call_name in symbol_aliases:
+
+        base_module, original_name = (
+            symbol_aliases[call_name]
+        )
+
+        target_file = module_file(
+            root,
+            base_module,
+        )
+
+        if target_file:
+
+            candidates = [
+                item
+                for item in definitions_by_name[original_name]
+                if item["file"] == target_file
+            ]
+
+            if candidates:
+                return candidates, "direct_import"
+
+            # 兼容包 __init__.py 重新导出的项目内定义
+            candidates = definitions_by_name[original_name]
+
+            if len(candidates) == 1:
+                return candidates, "direct_import"
+
+            return [], "project_import_no_matching_definition"
+
+        return [], "external_import"
+
+    # 7. 优先查找当前词法作用域中的定义
+    same_file_candidates = [
+        item
+        for item in definitions_by_name[target_name]
+        if item["file"] == call["caller_file"]
+    ]
+
+    caller_scopes = call.get(
+        "caller_function_scopes",
+        [],
+    )
+
+    for scope_name in reversed(caller_scopes):
+
+        expected_name = (
+            f"{scope_name}.{target_name}"
+        )
+
+        lexical_candidates = [
+            item
+            for item in same_file_candidates
+            if item["qualified_name"] == expected_name
+        ]
+
+        if lexical_candidates:
+            return lexical_candidates, "same_scope"
+
+    # 8. 匹配当前文件的模块级定义
+    module_candidates = [
+        item
+        for item in same_file_candidates
+        if (
+            item["qualified_name"] == target_name
+            and item["kind"] in {"function", "class"}
+            and item.get("parent_class") is None
+        )
+    ]
+
+    if len(module_candidates) == 1:
+        return module_candidates, "same_file"
+
+    if len(module_candidates) > 1:
+        return module_candidates, "ambiguous_same_file"
+
+    # 9. 全项目唯一名称匹配
+    all_candidates = [
+        item
+        for item in definitions_by_name[target_name]
+        if (
+            item["qualified_name"] == target_name
+            and item["kind"] in {"function", "class"}
+            and item.get("parent_class") is None
+        )
+    ]
+
+    if len(all_candidates) == 1:
+        return all_candidates, "unique_name"
+
+    if len(all_candidates) > 1:
+        return all_candidates, "ambiguous_name"
+
+    # 10. Python 内置函数和类型
+    builtin_object = getattr(
+        builtins,
+        call_name,
+        None,
+    )
+
+    if callable(builtin_object):
+        return [], "builtin"
+
+    return [], "unresolved"
+
+
+def analyze_repository_dependencies(
+    repository_path: str | Path,
+) -> dict:
+    """扫描 Python 仓库并构建静态函数调用关系。"""
+
+    root = Path(repository_path).expanduser().resolve()
+
+    if not root.is_dir():
+        raise NotADirectoryError(
+            f"Repository path does not exist: {root}"
+        )
+
+    definitions = []
+    call_sites = []
+    parse_errors = []
+
+    imports_by_file = {}
+    python_file_count = 0
+    parsed_files = []
+
+    # 第一步：扫描并解析所有 Python 文件。
+    # 先完成全项目扫描，后续才能利用其他文件中的函数返回值注解。
+    for current_root, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            name for name in dirnames
+            if name not in EXCLUDED_DIRS
+        ]
+
+        dirnames.sort()
+        filenames.sort()
+
+        current_dir = Path(current_root)
+
+        for filename in filenames:
+            file_path = current_dir / filename
+
+            if file_path.is_symlink():
+                continue
+
+            if file_path.suffix.lower() not in {
+                ".py",
+                ".pyi",
+            }:
+                continue
+
+            relative_path = file_path.relative_to(
+                root
+            ).as_posix()
+
+            try:
+                source = file_path.read_text(
+                    encoding="utf-8-sig",
+                    errors="replace",
+                )
+
+                tree = ast.parse(
+                    source,
+                    filename=relative_path,
+                )
+
+            except (OSError, SyntaxError) as exc:
+                parse_errors.append({
+                    "file": relative_path,
+                    "error": str(exc),
+                })
+                continue
+
+            python_file_count += 1
+            parsed_files.append((relative_path, tree))
+
+    # 第二步：预先收集函数返回值注解。
+    return_types_by_file = {}
+    return_item_types_by_file = {}
+
+    for relative_path, tree in parsed_files:
+        (
+            return_types_by_file[relative_path],
+            return_item_types_by_file[relative_path],
+        ) = _collect_function_return_types(tree)
+
+    global_function_return_types = _merge_unique_type_maps(
+        list(return_types_by_file.values())
+    )
+
+    global_function_return_item_types = _merge_unique_type_maps(
+        list(return_item_types_by_file.values())
+    )
+
+    # 再进行两轮推断，以便未写返回注解的函数也能利用其他函数的返回类型。
+    for _ in range(2):
+        updated_return_types = {}
+        updated_return_item_types = {}
+
+        for relative_path, tree in parsed_files:
+            (
+                updated_return_types[relative_path],
+                updated_return_item_types[relative_path],
+            ) = _collect_function_return_types(
+                tree,
+                global_function_return_types,
+                global_function_return_item_types,
+            )
+
+        return_types_by_file = updated_return_types
+        return_item_types_by_file = updated_return_item_types
+
+        global_function_return_types = _merge_unique_type_maps(
+            list(return_types_by_file.values())
+        )
+
+        global_function_return_item_types = _merge_unique_type_maps(
+            list(return_item_types_by_file.values())
+        )
+
+    class_field_types_by_file = {}
+    class_field_item_types_by_file = {}
+
+    for relative_path, tree in parsed_files:
+        (
+            class_field_types_by_file[relative_path],
+            class_field_item_types_by_file[relative_path],
+        ) = _collect_class_field_types(tree)
+
+    global_class_field_types = _merge_class_field_types(
+        list(class_field_types_by_file.values())
+    )
+
+    global_class_field_item_types = _merge_class_field_item_types(
+        list(class_field_item_types_by_file.values())
+    )
+
+    # 第三步：收集导入关系、变量类型、函数定义和调用点。
+    for relative_path, tree in parsed_files:
+        file_import_info = collect_import_info(
+            tree,
+            relative_path,
+            root,
+        )
+
+        file_import_info["scoped_imports"] = (
+            collect_scoped_import_info(
+                tree,
+                relative_path,
+                root,
+            )
+        )
+
+        imports_by_file[relative_path] = file_import_info
+
+        function_return_types = (
+            _build_file_function_return_types(
+                relative_path,
+                file_import_info,
+                root,
+                return_types_by_file,
+                global_function_return_types,
+            )
+        )
+
+        function_return_item_types = (
+            _build_file_function_return_item_types(
+                relative_path,
+                file_import_info,
+                root,
+                return_item_types_by_file,
+                global_function_return_item_types,
+            )
+        )
+
+        # 提取模块级变量类型。
+        module_variable_types = _collect_variable_types(
+            tree.body,
+            function_return_types=function_return_types,
+            function_return_item_types=function_return_item_types,
+            class_field_types=global_class_field_types,
+            class_field_item_types=global_class_field_item_types,
+        )
+
+        # 提取函数、类和函数调用。
+        collector = DefinitionCollector(
+            relative_path,
+            module_variable_types,
+            function_return_types,
+            function_return_item_types,
+            global_class_field_types,
+            global_class_field_item_types,
+        )
+
+        collector.visit(tree)
+
+        definitions.extend(collector.definitions)
+        call_sites.extend(collector.call_sites)
+
+        # 提取模块级调用。
+        module_collector = CallCollector()
+
+        for statement in tree.body:
+            module_collector.visit(statement)
+
+        for call in module_collector.calls:
+            call_data = dict(call)
+            receiver_node = call_data.pop(
+                "_receiver_node",
+                None,
+            )
+
+            receiver_type = _infer_expression_type(
+                receiver_node,
+                module_variable_types,
+                function_return_types,
+                global_class_field_types,
+            )
+
+            if receiver_type is None:
+                receiver_type = module_variable_types.get(
+                    call_data.get("receiver_path")
+                )
+
+            if receiver_type is None:
+                receiver_type = module_variable_types.get(
+                    call_data.get("receiver_name")
+                )
+
+            call_data["receiver_type"] = receiver_type
+
+            call_sites.append({
+                **call_data,
+                "caller_file": relative_path,
+                "caller_name": "<module>",
+                "caller_class": None,
+                "caller_qualified_name": "<module>",
+                "caller_function_scopes": [],
+                "caller_variable_types": dict(
+                    module_variable_types
+                ),
+            })
+
+    # 第二步：建立函数名称索引
+    definitions_by_name = defaultdict(list)
+
+    for definition in definitions:
+
+        definitions_by_name[
+            definition["name"]
+        ].append(definition)
+
+    # 第三步：解析函数调用目标
+    for call in call_sites:
+        file_import_info = imports_by_file.get(
+            call["caller_file"]
+        )
+
+        import_info = get_call_import_info(
+            file_import_info,
+            call,
+        )
+
+        candidates, resolution_method = (
+            resolve_call_targets(
+                call,
+                definitions_by_name,
+                import_info,
+                root,
+            )
+        )
+
+        call["candidate_targets"] = [
+            {
+                "kind": item["kind"],
+                "file": item["file"],
+                "qualified_name": item["qualified_name"],
+                "lineno": item["lineno"],
+            }
+            for item in candidates
+        ]
+
+        call["resolution_method"] = resolution_method
+
+    # 第四步：统计分析结果
+    function_count = sum(
+        item["kind"] == "function"
+        for item in definitions
+    )
+
+    class_count = sum(
+        item["kind"] == "class"
+        for item in definitions
+    )
+
+    resolved_count = sum(
+        len(call["candidate_targets"]) == 1
+        for call in call_sites
+    )
+
+    ambiguous_count = sum(
+        len(call["candidate_targets"]) > 1
+        for call in call_sites
+    )
+
+    external_count = sum(
+        call["resolution_method"].startswith("external_")
+        for call in call_sites
+    )
+
+    builtin_count = sum(
+        call["resolution_method"] in {
+            "builtin",
+            "builtin_method",
+        }
+        for call in call_sites
+    )
+
+    unresolved_count = sum(
+        (
+            call["resolution_method"].startswith("unresolved")
+            or call["resolution_method"].startswith("project_")
+        )
+        for call in call_sites
+    )
+
+    return {
+        "summary": {
+            "python_file_count": python_file_count,
+            "definition_count": len(definitions),
+            "function_count": function_count,
+            "class_count": class_count,
+            "call_site_count": len(call_sites),
+            "resolved_call_count": resolved_count,
+            "ambiguous_call_count": ambiguous_count,
+            "external_call_count": external_count,
+            "builtin_call_count": builtin_count,
+            "unresolved_call_count": unresolved_count,
+            "parse_error_file_count": len(parse_errors),
+        },
+        "definitions": definitions,
+        "call_sites": call_sites,
+        "parse_errors": parse_errors,
+    }

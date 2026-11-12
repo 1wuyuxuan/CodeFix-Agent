@@ -1,0 +1,39 @@
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+from app.schemas.repair_task import RepairTaskRead
+from app.schemas.repair_record import RepairRecordRead
+
+
+class RepairAttemptFinish(BaseModel):
+    """提交一轮修复结果的请求模型。"""
+
+    repair_record_id: int = Field(gt=0)
+
+    diagnosis: str = Field(min_length=1)
+
+    root_cause: str | None = None
+
+    patch_diff: str | None = None
+
+    test_command: str | None = None
+
+    test_output: str | None = None
+
+    test_status: str = "not_run"
+
+    task_status: Literal[
+        "completed",
+        "failed",
+    ] = "completed"
+
+    error_message: str | None = None
+
+
+class RepairAttemptResponse(BaseModel):
+    """修复任务及本轮修复记录的响应模型。"""
+
+    task: RepairTaskRead
+
+    record: RepairRecordRead

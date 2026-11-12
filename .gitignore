@@ -13,7 +13,7 @@ htmlcov/
 # IDE
 .idea/
 
-# Secrets
+# Environment variables and secrets
 .env
 .env.*
 !.env.example
@@ -21,3 +21,6 @@ htmlcov/
 # Build artifacts
 build/
 dist/
+
+# Logs
+*.log

@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+pytest
+httpx
+SQLAlchemy>=2.0,<3
+psycopg[binary]>=3.2
+python-dotenv>=1.0
+alembic
+openai>=1.0.0

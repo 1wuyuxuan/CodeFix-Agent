@@ -1,0 +1,900 @@
+import ast
+
+from app.services.dependency_analyzer import (
+    analyze_repository_dependencies,
+    module_file,
+    resolve_import_base,
+)
+
+
+def write_file(root, relative_path, content):
+    path = root / relative_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def test_module_file_supports_pyi(tmp_path):
+    write_file(tmp_path, "pkg/__init__.pyi", "")
+    write_file(tmp_path, "pkg/helper.pyi", "def run(): ...\n")
+    assert module_file(tmp_path, "pkg") == "pkg/__init__.pyi"
+    assert module_file(tmp_path, "pkg.helper") == "pkg/helper.pyi"
+
+
+def test_relative_import_from_pyi_package():
+    node = ast.parse("from . import helper").body[0]
+    result = resolve_import_base(node, "pkg/__init__.pyi")
+    assert result == "pkg"
+
+
+def test_local_direct_import(tmp_path):
+    write_file(tmp_path, "pkg/__init__.py", "")
+    write_file(tmp_path, "pkg/helper.py", "def run():\n    return True\n")
+    write_file(tmp_path, "main.py", """
+def main():
+    from pkg.helper import run as do_run
+    do_run()
+""")
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(item for item in result["call_sites"] if item["call_name"] == "do_run")
+    assert call["resolution_method"] == "direct_import"
+    assert call["candidate_targets"][0]["file"] == "pkg/helper.py"
+
+
+def test_local_module_import(tmp_path):
+    write_file(tmp_path, "pkg/__init__.py", "")
+    write_file(tmp_path, "pkg/helper.py", "def run():\n    return True\n")
+    write_file(tmp_path, "main.py", """
+def main():
+    import pkg.helper as helper
+    helper.run()
+""")
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(item for item in result["call_sites"] if item["call_name"] == "helper.run")
+    assert call["resolution_method"] == "imported_module"
+    assert call["candidate_targets"][0]["file"] == "pkg/helper.py"
+
+
+def test_nested_function_inherits_outer_import(tmp_path):
+    write_file(tmp_path, "pkg/__init__.py", "")
+    write_file(tmp_path, "pkg/helper.py", "def run():\n    return True\n")
+    write_file(tmp_path, "main.py", """
+def outer():
+    import pkg.helper as helper
+    def inner():
+        helper.run()
+    inner()
+""")
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(item for item in result["call_sites"] if item["call_name"] == "helper.run")
+    assert call["resolution_method"] == "imported_module"
+    assert call["candidate_targets"][0]["file"] == "pkg/helper.py"
+
+
+def test_local_import_overrides_module_import(tmp_path):
+    write_file(tmp_path, "pkg/__init__.py", "")
+    write_file(tmp_path, "pkg/one.py", "def run():\n    return 1\n")
+    write_file(tmp_path, "pkg/two.py", "def run():\n    return 2\n")
+    write_file(tmp_path, "main.py", """
+import pkg.one as helper
+def main():
+    import pkg.two as helper
+    helper.run()
+""")
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(item for item in result["call_sites"] if item["call_name"] == "helper.run")
+    assert call["candidate_targets"][0]["file"] == "pkg/two.py"
+
+
+def test_same_name_nested_functions_resolve_by_scope(tmp_path):
+    write_file(tmp_path, "main.py", """
+def outer():
+    def helper():
+        return 1
+    def inner():
+        helper()
+    inner()
+def other():
+    def helper():
+        return 2
+""")
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "helper" and item["caller_name"] == "inner"
+    )
+    assert call["resolution_method"] == "same_scope"
+    assert len(call["candidate_targets"]) == 1
+    assert call["candidate_targets"][0]["qualified_name"] == "outer.helper"
+
+
+def test_instance_method_from_constructor_is_resolved(tmp_path):
+    write_file(tmp_path, "pkg/worker.py", """
+class Worker:
+    def run(self):
+        return True
+""")
+    write_file(tmp_path, "main.py", """
+from pkg.worker import Worker
+def main():
+    worker = Worker()
+    worker.run()
+""")
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(item for item in result["call_sites"] if item["call_name"] == "worker.run")
+    assert call["resolution_method"] == "instance_method"
+    assert call["candidate_targets"][0]["qualified_name"] == "Worker.run"
+
+
+def test_annotated_parameter_instance_method_is_resolved(tmp_path):
+    write_file(tmp_path, "pkg/worker.py", """
+class Worker:
+    def run(self):
+        return True
+""")
+    write_file(tmp_path, "main.py", """
+from pkg.worker import Worker
+def main(worker: Worker):
+    worker.run()
+""")
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(item for item in result["call_sites"] if item["call_name"] == "worker.run")
+    assert call["resolution_method"] == "instance_method"
+    assert call["candidate_targets"][0]["file"] == "pkg/worker.py"
+
+
+def test_external_instance_method_is_classified(tmp_path):
+    write_file(tmp_path, "main.py", """
+from external_lib import Client
+def main():
+    client = Client()
+    client.execute()
+""")
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(item for item in result["call_sites"] if item["call_name"] == "client.execute")
+    assert call["resolution_method"] == "external_instance_method"
+
+
+def test_builtin_calls_are_classified(tmp_path):
+    write_file(tmp_path, "main.py", """
+def main(value):
+    text = str(value)
+    size = len(value)
+    data = {}
+    data.get("key")
+    values = []
+    values.append(1)
+""")
+    result = analyze_repository_dependencies(tmp_path)
+    methods = {
+        item["call_name"]: item["resolution_method"]
+        for item in result["call_sites"]
+    }
+    assert methods["str"] == "builtin"
+    assert methods["len"] == "builtin"
+    assert methods["data.get"] == "builtin_method"
+    assert methods["values.append"] == "builtin_method"
+
+
+def test_external_imported_object_method_is_classified(tmp_path):
+    write_file(tmp_path, "main.py", """
+from alembic import context
+def main():
+    context.configure()
+""")
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(item for item in result["call_sites"] if item["call_name"] == "context.configure")
+    assert call["resolution_method"] == "external_import_method"
+
+
+def test_unresolved_summary_excludes_external_and_builtin_calls(tmp_path):
+    write_file(tmp_path, "main.py", """
+from external_lib import Client
+def main():
+    client = Client()
+    client.execute()
+    print("hello")
+    missing_function()
+""")
+    result = analyze_repository_dependencies(tmp_path)
+    methods = [item["resolution_method"] for item in result["call_sites"]]
+    assert result["summary"]["external_call_count"] == 2
+    assert result["summary"]["builtin_call_count"] == 1
+    assert result["summary"]["unresolved_call_count"] == 1
+    assert methods.count("unresolved") == 1
+
+
+def test_loop_variable_types_are_inferred(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+def analyze(text: str, records: list[dict]):
+    for line in text.splitlines():
+        line.startswith("+")
+
+    for record in records:
+        record.get("name")
+""",
+    )
+    result = analyze_repository_dependencies(tmp_path)
+    calls = {
+        item["call_name"]: item
+        for item in result["call_sites"]
+    }
+    assert calls["line.startswith"]["resolution_method"] == "builtin_method"
+    assert calls["record.get"]["resolution_method"] == "builtin_method"
+
+
+def test_path_type_is_preserved_after_join(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(root: Path):
+    file_path = root / "main.py"
+    file_path.resolve()
+""",
+    )
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "file_path.resolve"
+    )
+    assert call["resolution_method"] == "external_instance_method"
+
+
+def test_regex_match_return_type_is_inferred(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+import re
+
+PATTERN = re.compile("test")
+
+def analyze(text: str):
+    match = PATTERN.search(text)
+    match.group(0)
+""",
+    )
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "match.group"
+    )
+    assert call["resolution_method"] == "external_instance_method"
+
+
+def test_session_factory_type_is_inferred(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from sqlalchemy.orm import sessionmaker
+
+SessionLocal = sessionmaker()
+
+def get_db():
+    db = SessionLocal()
+    db.close()
+""",
+    )
+    result = analyze_repository_dependencies(tmp_path)
+    calls = {
+        item["call_name"]: item
+        for item in result["call_sites"]
+    }
+    assert calls["SessionLocal"]["resolution_method"] == "external_factory"
+    assert calls["db.close"]["resolution_method"] == "external_instance_method"
+
+
+
+def test_function_return_annotation_is_used_for_variable_type(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def resolve_file(root: Path) -> Path | None:
+    return root
+
+def analyze(root: Path):
+    file_path = resolve_file(root)
+    file_path.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "file_path.exists"
+    )
+
+    assert call["caller_variable_types"]["file_path"] == "Path"
+    assert call["resolution_method"] == "external_instance_method"
+
+
+def test_unannotated_function_return_type_is_inferred(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def resolve_file(root: Path):
+    return root
+
+def analyze(root: Path):
+    file_path = resolve_file(root)
+    file_path.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "file_path.exists"
+    )
+
+    assert call["caller_variable_types"]["file_path"] == "Path"
+    assert call["resolution_method"] == "external_instance_method"
+
+
+def test_imported_function_return_type_is_inferred(tmp_path):
+    write_file(tmp_path, "pkg/__init__.py", "")
+    write_file(
+        tmp_path,
+        "pkg/path_utils.py",
+        """
+from pathlib import Path
+
+def resolve_file(root: Path) -> Path:
+    return root
+""",
+    )
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+from pkg.path_utils import resolve_file as locate
+
+def analyze(root: Path):
+    file_path = locate(root)
+    file_path.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "file_path.exists"
+    )
+
+    assert call["caller_variable_types"]["file_path"] == "Path"
+    assert call["resolution_method"] == "external_instance_method"
+
+
+def test_function_return_container_item_type_is_inferred(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+def load_records() -> list[dict]:
+    return []
+
+def analyze():
+    for record in load_records():
+        record.get("name")
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "record.get"
+    )
+
+    assert call["caller_variable_types"]["record"] == "dict"
+    assert call["resolution_method"] == "builtin_method"
+
+
+def test_instance_attribute_container_types_are_inferred(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+class Collector:
+    def __init__(self):
+        self.items = []
+        self.mapping = {}
+        self.names = set()
+
+    def add(self, key):
+        self.items.append(key)
+        self.mapping.pop(key, None)
+        self.names.add(key)
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+    methods = {
+        item["call_name"]: item["resolution_method"]
+        for item in result["call_sites"]
+    }
+
+    assert methods["self.items.append"] == "builtin_method"
+    assert methods["self.mapping.pop"] == "builtin_method"
+    assert methods["self.names.add"] == "builtin_method"
+
+
+def test_external_inherited_method_is_classified(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+import ast
+
+class Visitor(ast.NodeVisitor):
+    def visit_name(self, node):
+        self.visit(node)
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "self.visit"
+    )
+
+    assert call["resolution_method"] == "external_instance_method"
+
+
+def test_project_inherited_method_is_resolved(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+class Base:
+    def run(self):
+        return True
+
+class Child(Base):
+    def call(self):
+        self.run()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "self.run"
+    )
+
+    assert call["resolution_method"] == "inherited_method"
+    assert call["candidate_targets"][0]["qualified_name"] == "Base.run"
+
+
+def test_model_field_types_are_inferred_for_loop_items(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pydantic import BaseModel
+
+class Finding(BaseModel):
+    file: str
+
+class Diagnosis(BaseModel):
+    findings: list[Finding]
+
+def validate(diagnosis: Diagnosis):
+    for finding in diagnosis.findings:
+        finding.file.replace("/", "\\\\")
+        finding.model_copy()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+    calls = {
+        item["call_name"]: item
+        for item in result["call_sites"]
+    }
+
+    assert calls["finding.file.replace"]["resolution_method"] == "builtin_method"
+    assert calls["finding.model_copy"]["resolution_method"] == "external_instance_method"
+
+
+def test_unknown_function_name_is_not_used_as_return_type(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+def helper():
+    pass
+
+def analyze():
+    value = helper()
+    value.missing_method()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.missing_method"
+    )
+
+    assert "value" not in call["caller_variable_types"]
+    assert call["resolution_method"] == "unresolved_attribute_call"
+
+
+def test_nested_function_inside_method_resolves_self_method(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+class Worker:
+    def run(self):
+        return True
+
+    def process(self):
+        def helper():
+            self.run()
+        helper()
+"""
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "self.run"
+    )
+
+    assert call["caller_name"] == "helper"
+    assert call["caller_class"] is None
+
+    assert call["caller_qualified_name"] == "Worker.process.helper"
+
+    assert call["caller_variable_types"]["self"] == "Worker"
+
+    assert call["resolution_method"] == "instance_method"
+
+    assert (
+        call["candidate_targets"][0]["qualified_name"]
+        == "Worker.run"
+    )
+
+def test_instance_method_from_project_parent_is_resolved(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+class Base:
+    def run(self):
+        return True
+
+
+class Worker(Base):
+    pass
+
+
+def main():
+    worker = Worker()
+    worker.run()
+"""
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "worker.run"
+    )
+
+    assert call["resolution_method"] == "inherited_method"
+
+    assert (
+        call["candidate_targets"][0]["qualified_name"]
+        == "Base.run"
+    )
+
+def test_builtin_methods_on_complex_receivers_are_classified(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+def analyze(text: str):
+    text[:1].isupper()
+    "\\n".join([text])
+""",
+    )
+
+    result = analyze_repository_dependencies(
+        tmp_path
+    )
+
+    methods = {
+        item["target_name"]: item["resolution_method"]
+        for item in result["call_sites"]
+    }
+
+    assert methods["isupper"] == "builtin_method"
+    assert methods["join"] == "builtin_method"
+
+def test_typed_dict_get_and_nested_iterable_types_are_inferred(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from typing import TypedDict
+
+class Definition(TypedDict):
+    file: str
+
+class Dependency(TypedDict):
+    targets: list[Definition]
+
+class SymbolContext(TypedDict):
+    definition: Definition
+    upstream_callers: list[Definition]
+    downstream_dependencies: list[Dependency]
+
+class FileInfo(TypedDict):
+    symbols: list[SymbolContext]
+
+def analyze(files: list[FileInfo]):
+    for file_info in files:
+        for symbol_context in file_info.get("symbols", []):
+            definition = symbol_context.get("definition")
+            definition.get("file")
+
+            for item in symbol_context.get(
+                "upstream_callers", []
+            ):
+                item.get("file")
+
+            for dependency in symbol_context.get(
+                "downstream_dependencies", []
+            ):
+                for target in dependency.get("targets", []):
+                    target.get("file")
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    calls = result["call_sites"]
+
+    expected_calls = {
+        "file_info.get",
+        "symbol_context.get",
+        "definition.get",
+        "item.get",
+        "dependency.get",
+        "target.get",
+    }
+
+    for call_name in expected_calls:
+        call = next(
+            item
+            for item in calls
+            if item["call_name"] == call_name
+        )
+
+        assert call["resolution_method"] == "builtin_method"
+
+def test_dict_get_infers_default_value_type(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+def analyze(context: dict):
+    symbol = context.get("symbol", {})
+    symbol.get("name")
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    calls = {
+        item["call_name"]: item
+        for item in result["call_sites"]
+    }
+
+    assert (
+        calls["context.get"]["resolution_method"]
+        == "builtin_method"
+    )
+
+    assert (
+        calls["symbol.get"]["resolution_method"]
+        == "builtin_method"
+    )
+
+def test_private_class_constructor_and_annotated_instance_fields_are_inferred(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+class _Worker:
+    def __init__(self):
+        self.items: list[str] = []
+
+    def run(self):
+        self.items.append("test")
+
+
+def analyze():
+    worker = _Worker()
+    worker.run()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    calls = {
+        item["call_name"]: item
+        for item in result["call_sites"]
+    }
+
+    assert (
+        calls["worker.run"]["resolution_method"]
+        == "instance_method"
+    )
+
+    assert (
+        calls["self.items.append"]["resolution_method"]
+        == "builtin_method"
+    )
+
+
+def test_defaultdict_factory_value_type_is_inferred(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from collections import defaultdict
+
+def analyze():
+    data = defaultdict(set)
+    active = data["active"]
+    active.add("alice")
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "active.add"
+    )
+
+    assert call["caller_variable_types"].get("active") == "set"
+    assert call["resolution_method"] == "builtin_method"
+
+
+def test_nested_defaultdict_factory_value_type_is_inferred(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from collections import defaultdict
+
+def analyze():
+    data = defaultdict(lambda: defaultdict(set))
+
+    users = data["users"]
+    active = users["active"]
+
+    active.add("alice")
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "active.add"
+    )
+
+    assert call["caller_variable_types"].get("active") == "set"
+    assert call["resolution_method"] == "builtin_method"
+
+
+def test_bool_or_expression_infers_string_type(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+import os
+
+def analyze(value: str):
+    result = (
+        value or os.getenv("CODEFIX_KEY", "")
+    ).strip()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["target_name"] == "strip"
+    )
+
+    assert call["receiver_type"] == "str"
+    assert call["resolution_method"] == "builtin_method"
+
+
+def test_list_comprehension_variable_type_is_inferred(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+def analyze(evidence: str):
+    lines = [
+        item
+        for item in evidence.splitlines()
+        if item.strip()
+    ]
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "item.strip"
+    )
+
+    assert call["receiver_type"] == "str"
+    assert call["resolution_method"] == "builtin_method"
+
+
+def test_list_concatenation_item_type_is_inferred(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+def analyze(text: str, code_blocks: list[str]):
+    candidates = code_blocks + [text]
+
+    for candidate in candidates:
+        candidate.strip()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "candidate.strip"
+    )
+
+    print("\n接收对象类型:", call.get("receiver_type"))
+    print("接收对象名称:", call.get("receiver_name"))
+    print("接收对象路径:", call.get("receiver_path"))
+    print(
+        "调用位置变量类型:",
+        call.get("caller_variable_types")
+    )
+
+    assert call["receiver_type"] == "str"
+    assert call["resolution_method"] == "builtin_method"
