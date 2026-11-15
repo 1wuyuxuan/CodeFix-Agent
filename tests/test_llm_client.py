@@ -139,6 +139,14 @@ def test_generate_success(monkeypatch):
     assert fake_sdk.chat.completions.last_kwargs["stream"] is False
 
 
+    # 检查 Thinking 模式默认关闭
+    assert fake_sdk.chat.completions.last_kwargs["extra_body"] == {
+        "thinking": {
+            "type": "disabled"
+        }
+    }
+
+
 def test_generate_empty_choices(monkeypatch):
     """测试模型没有返回任何候选结果。"""
 
@@ -299,3 +307,140 @@ def test_close_client(monkeypatch):
     client.close()
 
     assert fake_sdk.closed is True
+
+
+@pytest.mark.parametrize(
+    ("system_prompt", "user_prompt", "max_tokens", "temperature"),
+    [
+        ("", "user", 4096, None),
+        ("system", " ", 4096, None),
+        ("system", "user", 0, None),
+        ("system", "user", 4096, -0.1),
+        ("system", "user", 4096, 2.1),
+    ],
+)
+def test_generate_invalid_parameters(
+    monkeypatch,
+    system_prompt,
+    user_prompt,
+    max_tokens,
+    temperature,
+):
+    """测试模型调用参数验证。"""
+
+    client, fake_sdk, _ = setup_client(monkeypatch)
+
+    with pytest.raises(ValueError):
+        client.generate(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+
+    # 参数无效时，不应该真正发送 API 请求
+    assert fake_sdk.chat.completions.last_kwargs is None
+
+def test_generate_thinking_and_response_format(monkeypatch):
+    """测试 Thinking 模式和 JSON 输出格式。"""
+
+    client, fake_sdk, _ = setup_client(
+        monkeypatch,
+        response=make_response(),
+    )
+
+    response_format = {
+        "type": "json_object"
+    }
+
+    client.generate(
+        system_prompt="system",
+        user_prompt="user",
+        thinking=True,
+        response_format=response_format,
+    )
+
+    kwargs = fake_sdk.chat.completions.last_kwargs
+
+    assert kwargs["extra_body"] == {
+        "thinking": {
+            "type": "enabled"
+        }
+    }
+
+    assert kwargs["response_format"] == response_format
+
+
+class FakeAPIException(Exception):
+    """模拟不同类型的 API 异常。"""
+
+    def __init__(self, message, status_code=None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+@pytest.mark.parametrize(
+    ("exception_name", "error_message", "expected_message"),
+    [
+        (
+            "AuthenticationError",
+            "Invalid API key",
+            "authentication failed",
+        ),
+        (
+            "RateLimitError",
+            "Too many requests",
+            "rate limit exceeded",
+        ),
+        (
+            "APITimeoutError",
+            "Request timeout",
+            "request timed out",
+        ),
+        (
+            "APIConnectionError",
+            "Connection failed",
+            "Failed to connect",
+        ),
+        (
+            "APIStatusError",
+            "Server error",
+            "HTTP 500",
+        ),
+    ],
+)
+def test_generate_specific_api_errors(
+    monkeypatch,
+    exception_name,
+    error_message,
+    expected_message,
+):
+    """测试不同 API 异常的分类处理。"""
+
+    # 将对应的 SDK 异常替换为模拟异常
+    monkeypatch.setattr(
+        llm_client_module,
+        exception_name,
+        FakeAPIException,
+    )
+
+    status_code = 500 if exception_name == "APIStatusError" else None
+
+    error = FakeAPIException(
+        error_message,
+        status_code=status_code,
+    )
+
+    client, _, _ = setup_client(
+        monkeypatch,
+        error=error,
+    )
+
+    with pytest.raises(
+        LLMClientError,
+        match=expected_message,
+    ):
+        client.generate(
+            system_prompt="system",
+            user_prompt="user",
+        )

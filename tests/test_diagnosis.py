@@ -234,9 +234,17 @@ def test_diagnose_repository_success(monkeypatch, tmp_path):
     assert client.closed is False
 
     # 检查 LLM 调用参数
-    assert client.generate_kwargs["max_tokens"] == 4096
-    assert client.generate_kwargs["temperature"] == 0.1
+    assert client.generate_kwargs["system_prompt"] == (
+        "你是一个代码审查助手。"
+    )
 
+    assert client.generate_kwargs["user_prompt"] == (
+        "请分析代码变更。"
+    )
+
+    assert client.generate_kwargs["max_tokens"] == 4096
+
+    assert client.generate_kwargs["temperature"] == 0.1
 
 def test_owned_client_closed_after_success(monkeypatch, tmp_path):
     """测试系统自行创建的 Client 在成功后关闭。"""
@@ -313,14 +321,33 @@ def test_owned_client_closed_after_parser_error(monkeypatch, tmp_path):
     assert client.closed is True
 
 
-def test_invalid_repository_path():
-    """测试无效仓库路径。"""
-
-    invalid_path = Path(
-        "__nonexistent_repository_for_test__"
-    ).resolve()
+def test_invalid_repository_path(tmp_path):
+    invalid_path = tmp_path / "nonexistent_repository"
 
     with pytest.raises(NotADirectoryError):
         diagnosis_service.diagnose_repository(
             repository_path=invalid_path,
         )
+
+def test_external_client_not_closed_after_error(
+    monkeypatch,
+    tmp_path,
+):
+    """测试外部传入的 Client 在调用失败后不会被关闭。"""
+
+    setup_pipeline(monkeypatch, tmp_path)
+
+    client = FakeLLMClient(
+        error=RuntimeError("Mock LLM API error")
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Mock LLM API error",
+    ):
+        diagnosis_service.diagnose_repository(
+            repository_path=tmp_path,
+            llm_client=client,
+        )
+
+    assert client.closed is False

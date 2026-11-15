@@ -38,7 +38,8 @@ def read_source_range(
     relative_file_path = Path(relative_path)
 
     # 只允许传入相对于仓库根目录的路径
-    if relative_file_path.is_absolute():
+    # 同时拒绝绝对路径和带盘符的路径
+    if relative_file_path.is_absolute() or relative_file_path.drive:
         return None
 
     # 4. 规范化目标文件路径
@@ -106,15 +107,33 @@ def match_definition(
     symbol_type = symbol.get("type")
     symbol_name = symbol.get("name")
 
-    candidates = [
-        item
-        for item in definitions
-        if (
-            item["file"] == relative_path
-            and item["name"] == symbol_name
-            and item["kind"] == symbol_type
-        )
-    ]
+    # 统一使用正斜杠，避免 Windows 和 Linux 路径格式不同
+    normalized_relative_path = Path(
+        relative_path.replace("\\", "/")
+    ).as_posix()
+
+    candidates = []
+
+    for item in definitions:
+        item_file = item.get("file")
+
+        if not isinstance(item_file, str):
+            continue
+
+        normalized_item_file = Path(
+            item_file.replace("\\", "/")
+        ).as_posix()
+
+        if normalized_item_file != normalized_relative_path:
+            continue
+
+        if item.get("name") != symbol_name:
+            continue
+
+        if item.get("kind") != symbol_type:
+            continue
+
+        candidates.append(item)
 
     if not candidates:
         return None
@@ -189,6 +208,7 @@ def get_definition_context(
     }
 
 
+
 def get_related_calls(
     root: Path,
     definition: dict,
@@ -221,7 +241,7 @@ def get_related_calls(
 
             targets = []
 
-            for candidate in call["candidate_targets"]:
+            for candidate in call.get("candidate_targets") or []:
 
                 target_definition = definition_index.get(
                     (
@@ -255,7 +275,8 @@ def get_related_calls(
                 }
 
         # 2. 查找其他函数对当前函数的调用
-        for candidate in call["candidate_targets"]:
+        # 注意：这里与上面的 if 保持相同缩进
+        for candidate in call.get("candidate_targets") or []:
 
             if (
                 candidate["file"] == target_file
@@ -267,35 +288,66 @@ def get_related_calls(
                     call["caller_qualified_name"],
                 )
 
-                caller_definition = definition_index.get(
-                    caller_key
-                )
+                # 同一个调用者只构建一次源码上下文
+                if caller_key not in upstream:
 
-                if caller_definition:
-                    caller_context = get_definition_context(
-                        root,
-                        caller_definition,
-                        max_source_lines,
+                    caller_definition = definition_index.get(
+                        caller_key
                     )
-                else:
-                    caller_context = {
-                        "kind": "module",
-                        "name": call["caller_qualified_name"],
-                        "file": call["caller_file"],
-                        "source": read_source_range(
+
+                    if caller_definition:
+                        caller_context = get_definition_context(
                             root,
-                            call["caller_file"],
-                            max(1, call["lineno"] - 5),
-                            call["lineno"] + 5,
-                            max_lines=max_source_lines,
-                        ),
+                            caller_definition,
+                            max_source_lines,
+                        )
+                    else:
+                        caller_context = {
+                            "kind": "module",
+                            "name": call["caller_qualified_name"],
+                            "file": call["caller_file"],
+                            "source": read_source_range(
+                                root,
+                                call["caller_file"],
+                                max(1, call["lineno"] - 5),
+                                call["lineno"] + 5,
+                                max_lines=max_source_lines,
+                            ),
+                        }
+
+                    upstream[caller_key] = {
+                        **caller_context,
+                        "call_sites": [],
                     }
 
-                upstream[caller_key] = {
-                    **caller_context,
+                # 保存当前调用位置
+                upstream_item = upstream[caller_key]
+
+                call_site = {
                     "call_name": call["call_name"],
-                    "call_lineno": call["lineno"],
+                    "lineno": call["lineno"],
+                    "resolution_method": call["resolution_method"],
                 }
+
+                # 防止重复记录
+                if call_site not in upstream_item["call_sites"]:
+                    upstream_item["call_sites"].append(call_site)
+
+    # 3. 所有调用关系收集完成后统一排序
+    for caller in upstream.values():
+
+        caller["call_sites"].sort(
+            key=lambda item: (
+                item["lineno"],
+                item["call_name"],
+            )
+        )
+
+        # 保留旧字段，兼容原有调用方式
+        first_call = caller["call_sites"][0]
+
+        caller["call_name"] = first_call["call_name"]
+        caller["call_lineno"] = first_call["lineno"]
 
     return {
         "upstream_callers": list(
@@ -306,6 +358,7 @@ def get_related_calls(
             downstream.values()
         )[:max_related],
     }
+
 
 
 
