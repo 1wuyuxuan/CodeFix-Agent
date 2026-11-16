@@ -9,6 +9,7 @@ def make_diagnosis(
     relative_path: str,
     line: int,
     evidence: str,
+    confidence: float = 0.8,
 ):
     """构造测试用的诊断结果。"""
 
@@ -23,7 +24,7 @@ def make_diagnosis(
                 "line": line,
                 "description": "测试诊断验证",
                 "evidence": evidence,
-                "confidence": 0.8,
+                "confidence": confidence,
             }
         ],
         "test_recommendations": [],
@@ -171,3 +172,103 @@ def test_changed_line_detection(tmp_path):
         "属于本次新增或修改" in message
         for message in finding.validation_messages
     )
+
+    assert finding.repair_eligible is True
+
+
+def test_repair_not_eligible_without_changed_line_map(tmp_path):
+    """没有 Git 变更记录时，不允许自动修复。"""
+
+    create_test_file(tmp_path)
+
+    diagnosis = make_diagnosis(
+        "app/sample.py",
+        2,
+        "def target():",
+    )
+
+    result = validate_diagnosis(
+        diagnosis,
+        tmp_path,
+    )
+
+    assert result.findings[0].repair_eligible is False
+
+
+def test_repair_not_eligible_when_line_not_changed(tmp_path):
+    """Bug 行号不属于本次修改时，不允许自动修复。"""
+
+    create_test_file(tmp_path)
+
+    diagnosis = make_diagnosis(
+        "app/sample.py",
+        2,
+        "def target():",
+    )
+
+    changed_line_map = {
+        "app/sample.py": {1}
+    }
+
+    result = validate_diagnosis(
+        diagnosis,
+        tmp_path,
+        changed_line_map,
+    )
+
+    assert result.findings[0].repair_eligible is False
+
+
+def test_repair_not_eligible_when_confidence_too_low(tmp_path):
+    """模型置信度低于 0.8 时，不允许自动修复。"""
+
+    create_test_file(tmp_path)
+
+    diagnosis = make_diagnosis(
+        "app/sample.py",
+        2,
+        "def target():",
+        confidence=0.79,
+    )
+
+    changed_line_map = {
+        "app/sample.py": {2}
+    }
+
+    result = validate_diagnosis(
+        diagnosis,
+        tmp_path,
+        changed_line_map,
+    )
+
+    assert result.findings[0].repair_eligible is False
+
+
+def test_repair_not_eligible_for_non_python_file(tmp_path):
+    """非 Python 文件不允许进入当前自动修复流程。"""
+
+    file_path = tmp_path / "app" / "sample.txt"
+    file_path.parent.mkdir(parents=True)
+
+    file_path.write_text(
+        "def target():\n",
+        encoding="utf-8",
+    )
+
+    diagnosis = make_diagnosis(
+        "app/sample.txt",
+        1,
+        "def target():",
+    )
+
+    changed_line_map = {
+        "app/sample.txt": {1}
+    }
+
+    result = validate_diagnosis(
+        diagnosis,
+        tmp_path,
+        changed_line_map,
+    )
+
+    assert result.findings[0].repair_eligible is False

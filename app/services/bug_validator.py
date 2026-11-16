@@ -81,12 +81,13 @@ def _match_evidence(
     return False
 
 
+
 def validate_diagnosis(
     diagnosis: RepositoryDiagnosis,
     repository_path: str | Path,
     changed_line_map: dict[str, set[int] | list[int]] | None = None,
 ) -> RepositoryDiagnosis:
-    """对仓库诊断结果进行静态验证。"""
+    """对仓库诊断结果进行静态验证，并判断自动修复资格。"""
 
     root = Path(repository_path).expanduser().resolve()
 
@@ -97,10 +98,20 @@ def validate_diagnosis(
 
     validated_findings = []
 
+    # 自动修复最低置信度
+    min_repair_confidence = 0.8
+
     for finding in diagnosis.findings:
 
         messages = []
         status = "needs_review"
+
+        # 各项准入条件
+        file_valid = False
+        python_file = False
+        line_valid = False
+        evidence_valid = False
+        changed_line_valid = False
 
         # 1. 检查文件路径
         file_path = _resolve_repository_file(
@@ -112,7 +123,6 @@ def validate_diagnosis(
             messages.append(
                 "文件路径无效或超出仓库根目录。"
             )
-
             status = "rejected"
 
         elif not file_path.is_file():
@@ -121,9 +131,21 @@ def validate_diagnosis(
             )
 
         else:
+            file_valid = True
+            python_file = file_path.suffix.lower() == ".py"
+
             messages.append(
                 "文件存在，路径检查通过。"
             )
+
+            if python_file:
+                messages.append(
+                    "目标文件为 Python 文件。"
+                )
+            else:
+                messages.append(
+                    "当前修复生成器仅支持 Python 文件。"
+                )
 
             # 2. 读取文件内容
             try:
@@ -153,16 +175,20 @@ def validate_diagnosis(
                     )
 
                 else:
+                    line_valid = True
+
                     messages.append(
                         f"行号有效：第 {finding.line} 行。"
                     )
 
                     # 4. 检查代码证据
-                    if _match_evidence(
+                    evidence_valid = _match_evidence(
                         lines,
                         finding.evidence,
                         finding.line,
-                    ):
+                    )
+
+                    if evidence_valid:
                         messages.append(
                             "代码证据在报告行号附近匹配成功。"
                         )
@@ -175,7 +201,7 @@ def validate_diagnosis(
                 if changed_line_map is None:
                     messages.append(
                         "未提供 Git 变更行号，"
-                        "暂时无法判断问题是否由本次修改引入。"
+                        "无法判断问题是否由本次修改引入。"
                     )
 
                 else:
@@ -189,29 +215,65 @@ def validate_diagnosis(
 
                     if changed_lines is None:
                         messages.append(
-                            "该文件不在已提供的变更行号清单中。"
+                            "该文件不在本次变更清单中。"
                         )
 
-                    elif finding.line in changed_lines:
+                    elif (
+                        finding.line is not None
+                        and finding.line in changed_lines
+                    ):
+                        changed_line_valid = True
+
                         messages.append(
                             "报告行号属于本次新增或修改的代码行。"
                         )
 
                     else:
                         messages.append(
-                            "报告行号不属于本次新增或修改的代码行，"
-                            "需要进一步检查关联代码。"
+                            "报告行号不属于本次新增或修改的代码行。"
                         )
 
-        # 静态检查不能直接证明 Bug 成立
-        if status != "rejected":
-            status = "needs_review"
+        # 6. 检查模型置信度
+        confidence_valid = (
+            finding.confidence >= min_repair_confidence
+        )
 
+        if confidence_valid:
+            messages.append(
+                "模型置信度达到自动修复准入要求。"
+            )
+        else:
+            messages.append(
+                "模型置信度不足，需要人工复核。"
+            )
+
+        # 7. 综合判断自动修复资格
+        repair_eligible = all([
+            file_valid,
+            python_file,
+            line_valid,
+            evidence_valid,
+            changed_line_valid,
+            confidence_valid,
+        ])
+
+        if repair_eligible:
+            messages.append(
+                "满足自动补丁生成的准入条件。"
+            )
+        else:
+            messages.append(
+                "当前诊断不满足自动修复准入条件。"
+            )
+
+        # 静态检查不能直接证明 Bug 一定成立
+        # 因此仍保留 needs_review 状态
         validated_findings.append(
             finding.model_copy(
                 update={
                     "validation_status": status,
                     "validation_messages": messages,
+                    "repair_eligible": repair_eligible,
                 }
             )
         )

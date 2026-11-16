@@ -74,6 +74,10 @@ class BugFinding(BaseModel):
     # 系统验证信息
     validation_status: ValidationStatus = "pending"
 
+    # 是否满足自动修复的基础准入条件
+    # True 不代表 Bug 已经得到最终证实
+    repair_eligible: bool = False
+
     validation_messages: list[str] = Field(
         default_factory=list,
     )

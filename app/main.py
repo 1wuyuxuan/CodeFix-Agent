@@ -12,6 +12,8 @@ from app.api.routes.dependency_graph import (
     router as dependency_graph_router,
 )
 
+from app.api.routes.diagnosis import router as diagnosis_router
+
 class HealthResponse(BaseModel):
     status: str
     service: str
@@ -33,6 +35,8 @@ app.include_router(indexing_router)
 app.include_router(repair_tasks_router)
 
 app.include_router(dependency_graph_router)
+
+app.include_router(diagnosis_router)
 
 @app.get("/")
 def read_root():

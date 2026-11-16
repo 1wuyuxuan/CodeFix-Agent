@@ -183,6 +183,7 @@ def format_source(
 
 def format_symbol(
     symbol_context: SymbolContext,
+    max_source_chars: int = 1200,
 ) -> str:
     """整理发生变化的函数或类。"""
 
@@ -209,7 +210,7 @@ def format_symbol(
     lines.extend([
         "",
         "相关源码：",
-        format_source(source),
+        format_source(source, max_source_chars),
     ])
 
     return "\n".join(lines)
@@ -296,7 +297,7 @@ def build_diagnosis_prompt(
     max_files: int = 6,
     max_symbols: int = 8,
     max_related_definitions: int = 8,
-    max_diff_chars_per_file: int = 800,
+    max_diff_chars_per_file: int = 6000,
     max_source_chars: int = 1200,
 ) -> dict:
     """根据代码上下文生成结构化 Bug 诊断 Prompt。"""
@@ -343,6 +344,7 @@ def build_diagnosis_prompt(
     used_chars = len(prefix)
 
     truncated_count = 0
+    diff_truncated_count = 0
     omitted_count = 0
 
     included_file_count = 0
@@ -529,6 +531,12 @@ def build_diagnosis_prompt(
             max_diff_chars_per_file,
         )
 
+        if (
+                file_info.get("diff_truncated")
+                or locally_truncated
+        ):
+            diff_truncated_count += 1
+
         content = (
             f"文件：{file_info.get('path')}\n"
             f"状态：{file_info.get('status')}\n"
@@ -627,7 +635,7 @@ def build_diagnosis_prompt(
 
         content = (
             f"所属文件：{file_info.get('path')}\n\n"
-            f"{format_symbol(symbol_context)}"
+f"{format_symbol(symbol_context, max_source_chars=max_source_chars)}"
         )
 
         added = add_section(
@@ -757,6 +765,7 @@ def build_diagnosis_prompt(
                 included_related_count
             ),
             "truncated_section_count": truncated_count,
+            "truncated_diff_count": diff_truncated_count,
             "omitted_section_count": omitted_count,
             "budget_exhausted": budget_exhausted,
         },
