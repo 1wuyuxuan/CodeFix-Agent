@@ -299,6 +299,6 @@ def apply_patch(
         applied=True,
         target_file=normalized_path,
         message="Patch applied successfully",
-        stdout=result.stdout,
-        stderr=result.stderr or None,
+        stdout=stdout.strip(),
+        stderr=stderr.strip() or None,
     )

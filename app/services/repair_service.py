@@ -198,9 +198,16 @@ def start_repair_attempt(
         repair_task_id,
     )
 
-    if task.status == "running":
+    allowed_start_statuses = {
+        "pending",
+        "failed",
+        "rejected",
+    }
+
+    if task.status not in allowed_start_statuses:
         raise InvalidRepairTaskStateError(
-            f"Repair task {repair_task_id} is already running"
+            f"Repair task {repair_task_id} "
+            f"cannot start from status: {task.status}"
         )
 
     attempt_number = task.attempt_count + 1
@@ -261,19 +268,17 @@ def finish_repair_attempt(
     if not diagnosis or not diagnosis.strip():
         raise ValueError("diagnosis cannot be empty")
 
-    if task_status == "completed" and test_status == "failed":
-        raise ValueError(
-            "A failed test cannot produce a completed repair task"
-        )
+
 
     task = get_task(
         db,
         repair_task_id,
     )
 
-    if task.status != "running":
+    if task.status not in {"running", "applying"}:
         raise InvalidRepairTaskStateError(
-            f"Repair task {repair_task_id} is not running"
+            f"Repair task {repair_task_id} "
+            f"cannot finish from status: {task.status}"
         )
 
     record = db.scalar(
@@ -292,6 +297,13 @@ def finish_repair_attempt(
     if record.attempt_number != task.attempt_count:
         raise InvalidRepairTaskStateError(
             "Repair record does not belong to the current attempt"
+        )
+
+    # 检查测试结果
+    if task_status == "completed" and test_status != "passed":
+        raise ValueError(
+            "A repair task can only be completed "
+            "when all tests pass"
         )
 
     now = datetime.now(timezone.utc)
