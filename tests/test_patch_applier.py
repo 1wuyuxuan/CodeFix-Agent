@@ -1,0 +1,402 @@
+
+import subprocess
+
+import pytest
+
+from app.services.patch_applier import apply_patch
+
+
+VALID_PATCH = """diff --git a/sample.py b/sample.py
+index 1111111..2222222 100644
+--- a/sample.py
++++ b/sample.py
+@@ -1,2 +1,4 @@
+ def calculate_average(total, count):
++    if count == 0:
++        raise ValueError("count cannot be zero")
+     return total / count
+"""
+
+
+def create_git_repo(tmp_path, extra_files=None):
+    """创建带有初始提交的临时 Git 仓库。"""
+
+    root = tmp_path / "repo"
+    root.mkdir()
+
+    subprocess.run(
+        ["git", "init", "-q"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+
+    subprocess.run(
+        ["git", "config", "core.autocrlf", "false"],
+        cwd=root,
+        check=True,
+    )
+
+    subprocess.run(
+        ["git", "config", "user.name", "CodeFix Test"],
+        cwd=root,
+        check=True,
+    )
+
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=root,
+        check=True,
+    )
+
+    (root / "sample.py").write_bytes(
+        b"def calculate_average(total, count):\n"
+        b"    return total / count\n"
+    )
+
+    for name, content in (extra_files or {}).items():
+        file_path = root / name
+        file_path.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+        file_path.write_bytes(content)
+
+    subprocess.run(
+        ["git", "add", "-A"],
+        cwd=root,
+        check=True,
+    )
+
+    subprocess.run(
+        ["git", "commit", "-m", "initial commit"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+
+    return root
+
+
+# ==============================
+# 1. 正常补丁应用
+# ==============================
+
+def test_apply_patch_success(tmp_path):
+    """测试有效补丁能够成功应用。"""
+
+    root = create_git_repo(tmp_path)
+
+    result = apply_patch(
+        root,
+        "sample.py",
+        VALID_PATCH,
+    )
+
+    assert result.applied is True
+    assert result.target_file == "sample.py"
+    assert result.message == "Patch applied successfully"
+
+    content = (root / "sample.py").read_text(
+        encoding="utf-8"
+    )
+
+    assert "if count == 0:" in content
+    assert "raise ValueError" in content
+
+    # 补丁只修改工作区，不自动提交或暂存
+    staged = subprocess.run(
+        ["git", "diff", "--cached", "--quiet"],
+        cwd=root,
+        check=False,
+    )
+
+    unstaged = subprocess.run(
+        ["git", "diff", "--quiet"],
+        cwd=root,
+        check=False,
+    )
+
+    assert staged.returncode == 0
+    assert unstaged.returncode == 1
+
+
+# ==============================
+# 2. 路径安全测试
+# ==============================
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "../outside.py",
+        "C:/outside.py",
+        "C:outside.py",
+        "/outside.py",
+        r"..\outside.py",
+    ],
+)
+def test_apply_patch_rejects_unsafe_path(
+    tmp_path,
+    relative_path,
+):
+    """测试拒绝不安全的文件路径。"""
+
+    root = create_git_repo(tmp_path)
+
+    result = apply_patch(
+        root,
+        relative_path,
+        VALID_PATCH,
+    )
+
+    assert result.applied is False
+
+
+def test_apply_patch_missing_file(tmp_path):
+    """测试目标文件不存在。"""
+
+    root = create_git_repo(tmp_path)
+
+    result = apply_patch(
+        root,
+        "missing.py",
+        VALID_PATCH,
+    )
+
+    assert result.applied is False
+    assert result.message == "Target file does not exist"
+
+
+# ==============================
+# 3. 补丁内容安全测试
+# ==============================
+
+def test_apply_patch_empty(tmp_path):
+    """测试拒绝空补丁。"""
+
+    root = create_git_repo(tmp_path)
+
+    result = apply_patch(
+        root,
+        "sample.py",
+        "",
+    )
+
+    assert result.applied is False
+    assert result.message == "Patch content cannot be empty"
+
+
+def test_apply_patch_wrong_file(tmp_path):
+    """测试拒绝修改非目标文件的补丁。"""
+
+    root = create_git_repo(
+        tmp_path,
+        {
+            "other.py": b"print('hello')\n",
+        },
+    )
+
+    result = apply_patch(
+        root,
+        "other.py",
+        VALID_PATCH,
+    )
+
+    assert result.applied is False
+    assert result.message == "Patch contains an unexpected file path"
+
+
+def test_apply_patch_multiple_files(tmp_path):
+    """测试拒绝同时修改多个文件。"""
+
+    root = create_git_repo(
+        tmp_path,
+        {
+            "other.py": b"print('old')\n",
+        },
+    )
+
+    second_patch = """diff --git a/other.py b/other.py
+index 3333333..4444444 100644
+--- a/other.py
++++ b/other.py
+@@ -1 +1,2 @@
+ print('old')
++print('new')
+"""
+
+    result = apply_patch(
+        root,
+        "sample.py",
+        VALID_PATCH + second_patch,
+    )
+
+    assert result.applied is False
+    assert result.message == "Patch must modify exactly one file"
+
+
+# ==============================
+# 4. 补丁应用失败测试
+# ==============================
+
+def test_apply_patch_context_mismatch(tmp_path):
+    """测试源码上下文不匹配时拒绝应用。"""
+
+    root = create_git_repo(tmp_path)
+
+    source = root / "sample.py"
+    original_content = source.read_bytes()
+
+    invalid_patch = VALID_PATCH.replace(
+        "def calculate_average(total, count):",
+        "def another_function(total, count):",
+    )
+
+    result = apply_patch(
+        root,
+        "sample.py",
+        invalid_patch,
+    )
+
+    assert result.applied is False
+    assert result.message == "Patch cannot be applied cleanly"
+
+    # 失败后原始源码不能发生变化
+    assert source.read_bytes() == original_content
+
+
+def test_apply_patch_non_git_directory(tmp_path):
+    """测试非 Git 仓库不能应用补丁。"""
+
+    root = tmp_path / "not_git"
+    root.mkdir()
+
+    (root / "sample.py").write_text(
+        "def calculate_average(total, count):\n"
+        "    return total / count\n",
+        encoding="utf-8",
+    )
+
+    result = apply_patch(
+        root,
+        "sample.py",
+        VALID_PATCH,
+    )
+
+    assert result.applied is False
+    assert result.message == "Directory is not a Git repository"
+
+
+def test_apply_patch_invalid_timeout(tmp_path):
+    """测试非法超时时间。"""
+
+    root = create_git_repo(tmp_path)
+
+    with pytest.raises(ValueError):
+        apply_patch(
+            root,
+            "sample.py",
+            VALID_PATCH,
+            timeout_seconds=0,
+        )
+
+
+# ==============================
+# 5. 用户已有修改保护
+# ==============================
+
+def test_apply_patch_preserves_unrelated_file_changes(
+    tmp_path,
+):
+    """测试应用补丁时保留其他文件的未提交修改。"""
+
+    root = create_git_repo(
+        tmp_path,
+        {
+            "notes.txt": b"original notes\n",
+        },
+    )
+
+    notes = root / "notes.txt"
+
+    # 模拟用户修改了其他文件，但尚未提交
+    notes.write_text(
+        "user's existing changes\n",
+        encoding="utf-8",
+    )
+
+    result = apply_patch(
+        root,
+        "sample.py",
+        VALID_PATCH,
+    )
+
+    assert result.applied is True
+
+    assert notes.read_text(
+        encoding="utf-8"
+    ) == "user's existing changes\n"
+
+    assert "count == 0" in (
+        root / "sample.py"
+    ).read_text(encoding="utf-8")
+
+
+def test_apply_patch_preserves_same_file_unrelated_changes(
+    tmp_path,
+):
+    """测试保留目标文件中与补丁无关的已有修改。"""
+
+    root = create_git_repo(tmp_path)
+
+    source = root / "sample.py"
+
+    with source.open("a", encoding="utf-8") as file:
+        file.write("\n# User's existing comment\n")
+
+    result = apply_patch(
+        root,
+        "sample.py",
+        VALID_PATCH,
+    )
+
+    assert result.applied is True
+
+    content = source.read_text(encoding="utf-8")
+
+    assert "count == 0" in content
+    assert "# User's existing comment" in content
+
+
+# ==============================
+# 6. 重复应用测试
+# ==============================
+
+def test_apply_patch_rejects_repeated_application(
+    tmp_path,
+):
+    """测试同一个补丁不能重复应用。"""
+
+    root = create_git_repo(tmp_path)
+
+    first_result = apply_patch(
+        root,
+        "sample.py",
+        VALID_PATCH,
+    )
+
+    assert first_result.applied is True
+
+    source = root / "sample.py"
+    applied_content = source.read_bytes()
+
+    second_result = apply_patch(
+        root,
+        "sample.py",
+        VALID_PATCH,
+    )
+
+    assert second_result.applied is False
+
+    # 第二次应用失败不能破坏第一次的结果
+    assert source.read_bytes() == applied_content
