@@ -37,3 +37,26 @@ class RepairAttemptResponse(BaseModel):
     task: RepairTaskRead
 
     record: RepairRecordRead
+
+class RepairReviewReject(BaseModel):
+    """人工拒绝代码补丁的请求模型。"""
+
+    reason: str = Field(
+        min_length=1,
+        max_length=2000,
+    )
+
+class RepairPatchSubmit(BaseModel):
+    """提交 AI 生成补丁进行人工审核的请求模型。"""
+
+    repair_record_id: int = Field(gt=0)
+
+    diagnosis: str = Field(
+        min_length=1,
+    )
+
+    patch_diff: str = Field(
+        min_length=1,
+    )
+
+    root_cause: str | None = None

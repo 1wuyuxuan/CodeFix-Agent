@@ -1,3 +1,11 @@
+import shlex
+
+from app.services.patch_applier import (
+    apply_patch,
+    rollback_patch,
+)
+
+from app.services.test_runner import run_pytest
 
 from datetime import datetime, timezone
 from typing import Literal
@@ -47,6 +55,8 @@ class RepairRecordNotFoundError(RepairServiceError):
 class InvalidRepairTaskStateError(RepairServiceError):
     """修复任务状态不允许当前操作。"""
 
+class PatchApplicationError(RepairServiceError):
+    """代码补丁应用失败。"""
 
 # ============================
 # 2. 创建修复任务
@@ -257,6 +267,12 @@ def finish_repair_attempt(
     test_status: str = "not_run",
     task_status: Literal["completed", "failed"] = "completed",
     error_message: str | None = None,
+    rollback_status: Literal[
+        "not_attempted",
+        "succeeded",
+        "failed",
+    ] = "not_attempted",
+    rollback_message: str | None = None,
 ) -> tuple[RepairTask, RepairRecord]:
     """
     保存一轮修复的最终结果。
@@ -312,9 +328,15 @@ def finish_repair_attempt(
     record.diagnosis = diagnosis
     record.root_cause = root_cause
     record.patch_diff = patch_diff
+
     record.test_command = test_command
     record.test_output = test_output
     record.test_status = test_status
+
+    # 保存自动回滚结果
+    record.rollback_status = rollback_status
+    record.rollback_message = rollback_message
+
     record.error_message = error_message
 
     # 更新任务状态
@@ -358,3 +380,442 @@ def list_repair_records(
         db,
         repair_task_id,
     )
+
+# ============================
+# 9. 提交补丁进行人工审核
+# ============================
+
+def submit_patch_for_review(
+    db: Session,
+    repair_task_id: int,
+    repair_record_id: int,
+    diagnosis: str,
+    patch_diff: str,
+    root_cause: str | None = None,
+) -> tuple[RepairTask, RepairRecord]:
+    """
+    保存 AI 生成的补丁，并提交人工审核。
+
+    1. 检查任务是否存在。
+    2. 检查任务是否处于 running 状态。
+    3. 检查修复记录是否存在。
+    4. 检查记录是否属于当前修复轮次。
+    5. 保存诊断结果和补丁。
+    6. 将任务状态修改为 awaiting_review。
+    """
+
+    if not diagnosis or not diagnosis.strip():
+        raise ValueError("diagnosis cannot be empty")
+
+    if not patch_diff or not patch_diff.strip():
+        raise ValueError("patch_diff cannot be empty")
+
+    task = get_task(
+        db,
+        repair_task_id,
+    )
+
+    if task.status != "running":
+        raise InvalidRepairTaskStateError(
+            f"Repair task {repair_task_id} "
+            f"is not running"
+        )
+
+    record = db.scalar(
+        select(RepairRecord).where(
+            RepairRecord.id == repair_record_id,
+            RepairRecord.repair_task_id == repair_task_id,
+        )
+    )
+
+    if record is None:
+        raise RepairRecordNotFoundError(
+            f"Repair record {repair_record_id} not found"
+        )
+
+    if record.attempt_number != task.attempt_count:
+        raise InvalidRepairTaskStateError(
+            "Repair record does not belong "
+            "to the current attempt"
+        )
+
+    # 保存 AI 生成的结果
+    record.diagnosis = diagnosis
+    record.root_cause = root_cause
+    record.patch_diff = patch_diff
+
+    record.test_status = "not_run"
+    record.test_command = None
+    record.test_output = None
+
+    record.rollback_status = "not_attempted"
+    record.rollback_message = None
+
+    record.error_message = None
+
+    # 等待人工审核
+    task.status = "awaiting_review"
+    task.error_message = None
+    task.completed_at = None
+
+    try:
+        db.commit()
+
+        db.refresh(task)
+        db.refresh(record)
+
+        return task, record
+
+    except Exception:
+        db.rollback()
+        raise
+
+# ============================
+# 10. 查询待审核补丁
+# ============================
+
+def get_pending_review(
+    db: Session,
+    repair_task_id: int,
+) -> tuple[RepairTask, RepairRecord]:
+    """获取指定任务当前等待审核的补丁。"""
+
+    task = get_task(
+        db,
+        repair_task_id,
+    )
+
+    if task.status != "awaiting_review":
+        raise InvalidRepairTaskStateError(
+            f"Repair task {repair_task_id} "
+            f"is not awaiting review"
+        )
+
+    record = db.scalar(
+        select(RepairRecord).where(
+            RepairRecord.repair_task_id == repair_task_id,
+            RepairRecord.attempt_number == task.attempt_count,
+        )
+    )
+
+    if record is None:
+        raise RepairRecordNotFoundError(
+            f"Review record for task {repair_task_id} not found"
+        )
+
+    if not record.patch_diff:
+        raise ValueError(
+            "No patch available for review"
+        )
+
+    return task, record
+
+
+# ============================
+# 11. 人工批准并应用补丁
+# ============================
+
+def _extract_patch_target_file(
+    patch_diff: str,
+) -> str:
+    """从 Git Diff 文件头提取目标文件路径。"""
+
+    if not patch_diff or not patch_diff.strip():
+        raise ValueError("Patch content cannot be empty")
+
+    headers = [
+        line
+        for line in patch_diff.splitlines()
+        if line.startswith("diff --git ")
+    ]
+
+    if len(headers) != 1:
+        raise ValueError(
+            "Patch must modify exactly one file"
+        )
+
+    try:
+        parts = shlex.split(headers[0])
+
+    except ValueError as exc:
+        raise ValueError(
+            "Invalid Git diff header"
+        ) from exc
+
+    if len(parts) != 4:
+        raise ValueError("Invalid Git diff header")
+
+    old_path = parts[2]
+    new_path = parts[3]
+
+    if (
+        not old_path.startswith("a/")
+        or not new_path.startswith("b/")
+        or old_path[2:] != new_path[2:]
+    ):
+        raise ValueError(
+            "Patch contains inconsistent file paths"
+        )
+
+    return old_path[2:]
+
+
+def approve_patch_for_application(
+    db: Session,
+    repair_task_id: int,
+) -> tuple[RepairTask, RepairRecord]:
+    """
+    人工批准补丁并将其应用到本地仓库。
+
+    1. 检查任务是否等待审核。
+    2. 获取当前修复记录。
+    3. 获取目标仓库路径。
+    4. 从 Git Diff 中提取目标文件。
+    5. 将任务状态修改为 applying。
+    6. 验证并应用补丁。
+    7. 保存应用结果。
+    """
+
+    task, record = get_pending_review(
+        db,
+        repair_task_id,
+    )
+
+    repository = get_repository(
+        db,
+        task.repository_id,
+    )
+
+    if repository is None:
+        raise RepositoryNotFoundError(
+            f"Repository {task.repository_id} not found"
+        )
+
+    if not repository.local_path:
+        raise ValueError(
+            "Repository local_path is not configured"
+        )
+
+    target_file = _extract_patch_target_file(
+        record.patch_diff
+    )
+
+    # 先持久化应用状态，避免应用过程中任务仍显示待审核
+    task.status = "applying"
+    task.error_message = None
+
+    try:
+        db.commit()
+        db.refresh(task)
+
+    except Exception:
+        db.rollback()
+        raise
+
+    # 使用已有补丁应用模块
+    result = apply_patch(
+        repository_path=repository.local_path,
+        relative_path=target_file,
+        patch_diff=record.patch_diff,
+    )
+
+    # 补丁应用失败，恢复待审核状态
+    if not result.applied:
+
+        task.status = "awaiting_review"
+        task.error_message = result.message
+        record.error_message = result.message
+
+        try:
+            db.commit()
+            db.refresh(task)
+            db.refresh(record)
+
+        except Exception:
+            db.rollback()
+            raise
+
+        raise PatchApplicationError(
+            result.message
+        )
+
+    # 补丁应用成功，开始自动执行测试
+
+    # 初始化自动回滚状态
+    rollback_status = "not_attempted"
+    rollback_message = None
+
+    try:
+        test_result = run_pytest(
+            repository.local_path,
+        )
+
+    except Exception as exc:
+        # 测试执行过程发生意外异常
+        # 仍然触发后续自动回滚
+        test_status = "failed"
+
+        test_command = "python -m pytest -q (runner exception)"
+
+        test_output = (
+            "Test runner raised an unexpected exception: "
+            f"{type(exc).__name__}: {exc}"
+        )
+
+        error_message = (
+            "Automated test execution failed unexpectedly: "
+            f"{type(exc).__name__}: {exc}."
+        )
+
+    else:
+        test_command = test_result.command
+
+        # 根据测试结果确定测试状态
+        if test_result.timed_out:
+            test_status = "timeout"
+            error_message = "Automated tests timed out."
+
+        elif not test_result.passed:
+            test_status = "failed"
+            error_message = (
+                "Automated tests failed with exit code "
+                f"{test_result.return_code}."
+            )
+
+        else:
+            test_status = "passed"
+            error_message = None
+
+        # 保存原始测试输出
+        test_output = test_result.output or ""
+
+
+
+    # 3. 测试失败或超时时，自动尝试回滚补丁
+    if test_status != "passed":
+
+        try:
+            rollback_result = rollback_patch(
+                repository_path=repository.local_path,
+                relative_path=target_file,
+                patch_diff=record.patch_diff,
+            )
+
+            if rollback_result.applied:
+                rollback_status = "succeeded"
+
+                rollback_message = (
+                    "Automatic rollback succeeded. "
+                    "The applied patch has been reverted."
+                )
+
+            else:
+
+                rollback_status = "failed"
+
+                rollback_message = (
+                    "Automatic rollback failed: "
+                    f"{rollback_result.message}. "
+                    "Manual intervention is required."
+                )
+
+                if rollback_result.stderr:
+                    rollback_message += (
+                        f" Details: {rollback_result.stderr}"
+                    )
+
+        except Exception as exc:
+
+            rollback_status = "failed"
+
+            rollback_message = (
+                "Automatic rollback raised an unexpected "
+                f"exception: {type(exc).__name__}: {exc}. "
+                "Manual intervention is required."
+            )
+
+        # 4. 将回滚结果追加到测试日志
+        test_output += (
+            "\n\n[Automatic Rollback]\n"
+            + rollback_message
+        )
+
+        # 5. 同时记录测试失败和回滚结果
+        error_message = (
+            f"{error_message} {rollback_message}"
+        )
+
+    # 6. 根据测试结果确定任务最终状态
+    task_status = (
+        "completed"
+        if test_status == "passed"
+        else "failed"
+    )
+
+    # 7. 保存本轮修复、测试和回滚结果
+    return finish_repair_attempt(
+        db=db,
+        repair_task_id=repair_task_id,
+        repair_record_id=record.id,
+        diagnosis=record.diagnosis,
+        root_cause=record.root_cause,
+        patch_diff=record.patch_diff,
+        test_command=test_command,
+        test_output=test_output,
+        test_status=test_status,
+        task_status=task_status,
+        error_message=error_message,
+        rollback_status=rollback_status,
+        rollback_message=rollback_message,
+    )
+
+
+
+
+# ============================
+# 12. 人工拒绝补丁
+# ============================
+
+def reject_patch_review(
+    db: Session,
+    repair_task_id: int,
+    reason: str,
+) -> tuple[RepairTask, RepairRecord]:
+    """
+    人工拒绝当前补丁并保存拒绝原因。
+
+    1. 检查拒绝原因。
+    2. 检查任务是否等待审核。
+    3. 获取当前修复记录。
+    4. 保存拒绝原因。
+    5. 将任务状态修改为 rejected。
+    """
+
+    if not reason or not reason.strip():
+        raise ValueError(
+            "Rejection reason cannot be empty"
+        )
+
+    task, record = get_pending_review(
+        db,
+        repair_task_id,
+    )
+
+    reason = reason.strip()
+
+    task.status = "rejected"
+    task.error_message = reason
+
+    record.error_message = reason
+
+    try:
+        db.commit()
+
+        db.refresh(task)
+        db.refresh(record)
+
+        return task, record
+
+    except Exception:
+        db.rollback()
+        raise

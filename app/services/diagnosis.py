@@ -54,6 +54,7 @@ def diagnose_repository(
     llm_client: LLMClient | None = None,
     max_chars: int = 30000,
     max_tokens: int = 4096,
+    problem_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """分析代码仓库变更，调用 LLM 诊断 Bug 并进行静态验证。"""
 
@@ -76,10 +77,22 @@ def diagnose_repository(
     )
 
     # 2. 构建诊断 Prompt
-    prompt_result = build_repository_diagnosis_prompt(
-        root,
-        max_chars=max_chars,
-    )
+    if problem_context is None:
+
+        # 兼容原有的仓库变更诊断模式
+        prompt_result = build_repository_diagnosis_prompt(
+            root,
+            max_chars=max_chars,
+        )
+
+    else:
+
+        # 新增问题驱动诊断模式
+        prompt_result = build_repository_diagnosis_prompt(
+            root,
+            max_chars=max_chars,
+            problem_context=problem_context,
+        )
 
     system_prompt = prompt_result["system_prompt"]
     user_prompt = prompt_result["user_prompt"]

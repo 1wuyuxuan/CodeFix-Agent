@@ -97,6 +97,20 @@ class RepairRecord(Base):
         default="not_run",
     )
 
+    # 自动回滚状态
+    rollback_status: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+        default="not_attempted",
+        server_default="not_attempted",
+    )
+
+    # 自动回滚结果及错误详情
+    rollback_message: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
     # 本轮修复失败时的错误信息
     error_message: Mapped[str | None] = mapped_column(
         Text,

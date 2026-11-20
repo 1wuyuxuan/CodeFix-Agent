@@ -4,7 +4,10 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import shlex
 import subprocess
 
-from app.services.patch_validator import validate_patch
+from app.services.patch_validator import (
+    validate_patch,
+    validate_reverse_patch,
+)
 
 
 @dataclass(frozen=True)
@@ -299,6 +302,172 @@ def apply_patch(
         applied=True,
         target_file=normalized_path,
         message="Patch applied successfully",
+        stdout=stdout.strip(),
+        stderr=stderr.strip() or None,
+    )
+
+
+def rollback_patch(
+    repository_path: str | Path,
+    relative_path: str,
+    patch_diff: str,
+    timeout_seconds: float = 10.0,
+) -> PatchApplyResult:
+    """
+    安全撤销已经应用的代码补丁。
+
+    1. 检查仓库和目标文件路径。
+    2. 检查补丁文件头。
+    3. 验证反向补丁能否安全应用。
+    4. 使用 Git Reverse Apply 执行回滚。
+    5. 检查回滚结果。
+
+    如果用户已有修改与回滚内容冲突，
+    则拒绝执行回滚。
+    """
+
+    if timeout_seconds <= 0:
+        raise ValueError(
+            "timeout_seconds must be greater than 0"
+        )
+
+    root = Path(
+        repository_path
+    ).expanduser().resolve()
+
+    if not root.is_dir():
+        return PatchApplyResult(
+            applied=False,
+            target_file=str(relative_path),
+            message="Repository directory does not exist",
+        )
+
+    # 1. 检查目标文件路径
+    try:
+        normalized_path = _normalize_relative_path(
+            relative_path
+        )
+
+    except ValueError as exc:
+        return PatchApplyResult(
+            applied=False,
+            target_file=str(relative_path),
+            message=str(exc),
+        )
+
+    target_file = (
+        root / Path(*PurePosixPath(normalized_path).parts)
+    ).resolve()
+
+    try:
+        target_file.relative_to(root)
+
+    except ValueError:
+        return PatchApplyResult(
+            applied=False,
+            target_file=normalized_path,
+            message="Target file is outside the repository",
+        )
+
+    if not target_file.is_file():
+        return PatchApplyResult(
+            applied=False,
+            target_file=normalized_path,
+            message="Target file does not exist",
+        )
+
+    # 2. 检查补丁文件头
+    try:
+        _validate_patch_headers(
+            patch_diff,
+            normalized_path,
+        )
+
+    except ValueError as exc:
+        return PatchApplyResult(
+            applied=False,
+            target_file=normalized_path,
+            message=str(exc),
+        )
+
+    # 3. 检查反向补丁是否可以安全应用
+    validation = validate_reverse_patch(
+        repository_path=root,
+        relative_path=normalized_path,
+        patch_diff=patch_diff,
+        timeout_seconds=timeout_seconds,
+    )
+
+    if not validation.valid:
+        return PatchApplyResult(
+            applied=False,
+            target_file=normalized_path,
+            message=validation.message,
+            stderr=validation.stderr,
+        )
+
+    # 4. 使用 Git Reverse Apply 执行回滚
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "apply",
+                "--reverse",
+                "--whitespace=error",
+            ],
+            cwd=root,
+            input=patch_diff.encode("utf-8"),
+            capture_output=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+
+        stdout = result.stdout.decode(
+            "utf-8",
+            errors="replace",
+        )
+
+        stderr = result.stderr.decode(
+            "utf-8",
+            errors="replace",
+        )
+
+    except subprocess.TimeoutExpired:
+        return PatchApplyResult(
+            applied=False,
+            target_file=normalized_path,
+            message="Patch rollback timed out",
+        )
+
+    except FileNotFoundError:
+        return PatchApplyResult(
+            applied=False,
+            target_file=normalized_path,
+            message="Git executable not found",
+        )
+
+    # 5. 检查 Git 执行结果
+    if result.returncode != 0:
+        return PatchApplyResult(
+            applied=False,
+            target_file=normalized_path,
+            message="Patch rollback failed",
+            stdout=stdout.strip(),
+            stderr=stderr.strip(),
+        )
+
+    # 6. 检查目标文件是否仍然存在
+    if not target_file.is_file():
+        return PatchApplyResult(
+            applied=False,
+            target_file=normalized_path,
+            message="Target file is missing after rollback",
+        )
+
+    return PatchApplyResult(
+        applied=True,
+        target_file=normalized_path,
+        message="Patch rolled back successfully",
         stdout=stdout.strip(),
         stderr=stderr.strip() or None,
     )

@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 
 import pytest
 
@@ -28,10 +29,15 @@ from app.services.repair_service import (
     start_repair_attempt,
     finish_repair_attempt,
     list_repair_records,
+    submit_patch_for_review,
+    get_pending_review,
     RepositoryNotFoundError,
     RepairTaskNotFoundError,
     RepairRecordNotFoundError,
     InvalidRepairTaskStateError,
+    approve_patch_for_application,
+    reject_patch_review,
+    PatchApplicationError,
 )
 
 
@@ -769,3 +775,936 @@ def test_finish_attempt_transaction_rollback(
     )
 
     assert refreshed_record.test_status == "not_run"
+
+
+# ============================
+# 9. 人工审核服务测试
+# ============================
+
+
+def test_submit_patch_for_review_success(db_session):
+    """成功提交补丁进行人工审核。"""
+
+    repository = create_test_repository(db_session)
+
+    task = create_test_task(
+        db_session,
+        repository.id,
+    )
+
+    task, record = start_repair_attempt(
+        db_session,
+        task.id,
+    )
+
+    patch_diff = (
+        "diff --git a/example.py b/example.py\n"
+        "--- a/example.py\n"
+        "+++ b/example.py\n"
+        "@@ -1 +1 @@\n"
+        "-print('old')\n"
+        "+print('new')\n"
+    )
+
+    task, record = submit_patch_for_review(
+        db_session,
+        task.id,
+        record.id,
+        diagnosis="Potential null pointer error",
+        patch_diff=patch_diff,
+        root_cause="Missing input validation",
+    )
+
+    assert task.status == "awaiting_review"
+    assert record.patch_diff == patch_diff
+    assert record.diagnosis == "Potential null pointer error"
+    assert record.root_cause == "Missing input validation"
+    assert record.test_status == "not_run"
+    assert record.test_command is None
+
+
+@pytest.mark.parametrize(
+    ("diagnosis", "patch_diff"),
+    [
+        ("", "valid patch"),
+        ("Valid diagnosis", ""),
+    ],
+)
+def test_submit_patch_for_review_rejects_empty_content(
+    db_session,
+    diagnosis,
+    patch_diff,
+):
+    """拒绝空诊断或空补丁。"""
+
+    with pytest.raises(ValueError):
+
+        submit_patch_for_review(
+            db_session,
+            999999,
+            999999,
+            diagnosis=diagnosis,
+            patch_diff=patch_diff,
+        )
+
+
+def test_submit_patch_for_review_non_running_task(db_session):
+    """非运行状态的任务不能提交审核。"""
+
+    repository = create_test_repository(db_session)
+
+    task = create_test_task(
+        db_session,
+        repository.id,
+    )
+
+    with pytest.raises(InvalidRepairTaskStateError):
+
+        submit_patch_for_review(
+            db_session,
+            task.id,
+            999999,
+            diagnosis="Test diagnosis",
+            patch_diff="Test patch",
+        )
+
+
+def test_submit_patch_for_review_missing_record(db_session):
+    """修复记录不存在时不能提交审核。"""
+
+    repository = create_test_repository(db_session)
+
+    task = create_test_task(
+        db_session,
+        repository.id,
+    )
+
+    start_repair_attempt(
+        db_session,
+        task.id,
+    )
+
+    with pytest.raises(RepairRecordNotFoundError):
+
+        submit_patch_for_review(
+            db_session,
+            task.id,
+            999999,
+            diagnosis="Test diagnosis",
+            patch_diff="Test patch",
+        )
+
+
+def test_submit_patch_for_review_wrong_attempt(db_session):
+    """不能提交不属于当前轮次的修复记录。"""
+
+    repository = create_test_repository(db_session)
+
+    task = create_test_task(
+        db_session,
+        repository.id,
+    )
+
+    task, record = start_repair_attempt(
+        db_session,
+        task.id,
+    )
+
+    wrong_record = RepairRecord(
+        repair_task_id=task.id,
+        attempt_number=99,
+        diagnosis="Wrong attempt",
+    )
+
+    db_session.add(wrong_record)
+    db_session.commit()
+
+    with pytest.raises(InvalidRepairTaskStateError):
+
+        submit_patch_for_review(
+            db_session,
+            task.id,
+            wrong_record.id,
+            diagnosis="Test diagnosis",
+            patch_diff="Test patch",
+        )
+
+
+def test_get_pending_review_success(db_session):
+    """成功查询待审核补丁。"""
+
+    repository = create_test_repository(db_session)
+
+    task = create_test_task(
+        db_session,
+        repository.id,
+    )
+
+    task, record = start_repair_attempt(
+        db_session,
+        task.id,
+    )
+
+    patch_diff = "Test patch content"
+
+    submit_patch_for_review(
+        db_session,
+        task.id,
+        record.id,
+        diagnosis="Test diagnosis",
+        patch_diff=patch_diff,
+    )
+
+    task, record = get_pending_review(
+        db_session,
+        task.id,
+    )
+
+    assert task.status == "awaiting_review"
+    assert record.id is not None
+    assert record.patch_diff == patch_diff
+
+
+def test_get_pending_review_non_review_task(db_session):
+    """非待审核状态的任务不能查询审核补丁。"""
+
+    repository = create_test_repository(db_session)
+
+    task = create_test_task(
+        db_session,
+        repository.id,
+    )
+
+    with pytest.raises(InvalidRepairTaskStateError):
+
+        get_pending_review(
+            db_session,
+            task.id,
+        )
+
+
+def test_get_pending_review_missing_record(db_session):
+    """待审核任务缺少对应修复记录时应抛出异常。"""
+
+    repository = create_test_repository(db_session)
+
+    task = create_test_task(
+        db_session,
+        repository.id,
+    )
+
+    task.status = "awaiting_review"
+    task.attempt_count = 1
+
+    db_session.commit()
+
+    with pytest.raises(RepairRecordNotFoundError):
+
+        get_pending_review(
+            db_session,
+            task.id,
+        )
+
+
+def test_get_pending_review_without_patch(db_session):
+    """修复记录没有补丁时不能进入审核。"""
+
+    repository = create_test_repository(db_session)
+
+    task = create_test_task(
+        db_session,
+        repository.id,
+    )
+
+    task, record = start_repair_attempt(
+        db_session,
+        task.id,
+    )
+
+    task.status = "awaiting_review"
+    record.patch_diff = None
+
+    db_session.commit()
+
+    with pytest.raises(ValueError):
+
+        get_pending_review(
+            db_session,
+            task.id,
+        )
+
+
+def test_get_pending_review_missing_task(db_session):
+    """查询不存在的任务时应抛出异常。"""
+
+    with pytest.raises(RepairTaskNotFoundError):
+
+        get_pending_review(
+            db_session,
+            999999,
+        )
+
+def create_review_ready_task(db, tmp_path):
+    """创建一个等待人工审核的修复任务。"""
+
+    repository = create_test_repository(db)
+
+    repository.local_path = str(tmp_path)
+    db.commit()
+
+    task = create_test_task(
+        db,
+        repository.id,
+    )
+
+    task, record = start_repair_attempt(
+        db,
+        task.id,
+    )
+
+    patch_diff = """diff --git a/app/example.py b/app/example.py
+index 1111111..2222222 100644
+--- a/app/example.py
++++ b/app/example.py
+@@ -1 +1 @@
+-print("old")
++print("new")
+"""
+
+    task, record = submit_patch_for_review(
+        db,
+        task.id,
+        record.id,
+        diagnosis="Example bug diagnosis",
+        patch_diff=patch_diff,
+    )
+
+    return repository, task, record, patch_diff
+
+
+def test_approve_patch_for_application_success(
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    repository, task, record, patch_diff = (
+        create_review_ready_task(
+            db_session,
+            tmp_path,
+        )
+    )
+
+    calls = {}
+
+    # 模拟补丁应用成功
+    def fake_apply_patch(**kwargs):
+        calls.update(kwargs)
+
+        return SimpleNamespace(
+            applied=True,
+            message="Patch applied successfully",
+        )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.apply_patch",
+        fake_apply_patch,
+    )
+
+    # 模拟自动测试通过
+    def fake_run_pytest(repository_path):
+        calls["test_repository_path"] = str(repository_path)
+
+        return SimpleNamespace(
+            passed=True,
+            command="python -m pytest -q",
+            output="3 passed in 0.12s",
+            return_code=0,
+            timed_out=False,
+        )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.run_pytest",
+        fake_run_pytest,
+    )
+
+    # 执行人工批准
+    updated_task, updated_record = (
+        approve_patch_for_application(
+            db_session,
+            task.id,
+        )
+    )
+
+    # 验证任务状态
+    assert updated_task.status == "completed"
+    assert updated_task.error_message is None
+
+    # 验证补丁
+    assert updated_record.patch_diff == patch_diff
+    assert updated_record.error_message is None
+
+    # 验证自动测试结果
+    assert updated_record.test_status == "passed"
+    assert updated_record.test_command == (
+        "python -m pytest -q"
+    )
+    assert updated_record.test_output == (
+        "3 passed in 0.12s"
+    )
+
+    # 验证调用参数
+    assert calls["repository_path"] == str(tmp_path)
+    assert calls["relative_path"] == "app/example.py"
+    assert calls["patch_diff"] == patch_diff
+    assert calls["test_repository_path"] == str(tmp_path)
+
+
+def test_approve_patch_application_failure(
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    _, task, record, _ = create_review_ready_task(
+        db_session,
+        tmp_path,
+    )
+
+    def fake_apply_patch(**kwargs):
+        return SimpleNamespace(
+            applied=False,
+            message="Patch cannot be applied cleanly",
+        )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.apply_patch",
+        fake_apply_patch,
+    )
+
+    with pytest.raises(PatchApplicationError):
+
+        approve_patch_for_application(
+            db_session,
+            task.id,
+        )
+
+    db_session.refresh(task)
+    db_session.refresh(record)
+
+    assert task.status == "awaiting_review"
+
+    assert task.error_message == (
+        "Patch cannot be applied cleanly"
+    )
+
+    assert record.error_message == (
+        "Patch cannot be applied cleanly"
+    )
+
+def test_reject_patch_review_success(
+    db_session,
+    tmp_path,
+):
+    _, task, record, _ = create_review_ready_task(
+        db_session,
+        tmp_path,
+    )
+
+    reason = "补丁修改范围过大，需要重新生成"
+
+    updated_task, updated_record = reject_patch_review(
+        db_session,
+        task.id,
+        reason,
+    )
+
+    assert updated_task.status == "rejected"
+
+    assert updated_task.error_message == reason
+
+    assert updated_record.error_message == reason
+
+
+def test_approve_patch_automatic_rollback_success(
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    """测试自动测试失败后成功回滚补丁。"""
+
+    _, task, record, patch_diff = create_review_ready_task(
+        db_session,
+        tmp_path,
+    )
+
+    calls = {}
+
+    monkeypatch.setattr(
+        "app.services.repair_service.apply_patch",
+        lambda **kwargs: SimpleNamespace(
+            applied=True,
+            message="Patch applied successfully",
+        ),
+    )
+
+    def fake_run_pytest(repository_path):
+        return SimpleNamespace(
+            passed=False,
+            command="python -m pytest -q",
+            output="2 failed, 5 passed",
+            return_code=1,
+            timed_out=False,
+        )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.run_pytest",
+        fake_run_pytest,
+    )
+
+    def fake_rollback_patch(**kwargs):
+        calls.update(kwargs)
+
+        return SimpleNamespace(
+            applied=True,
+            message="Patch rolled back successfully",
+            stderr=None,
+        )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.rollback_patch",
+        fake_rollback_patch,
+    )
+
+    updated_task, updated_record = approve_patch_for_application(
+        db_session,
+        task.id,
+    )
+
+    assert updated_task.status == "failed"
+
+    assert updated_record.test_status == "failed"
+
+    # 检查自动回滚状态是否持久化
+    assert updated_record.rollback_status == "succeeded"
+
+    assert updated_record.rollback_message is not None
+
+    assert "Automatic rollback succeeded" in (
+        updated_record.rollback_message
+    )
+
+    assert updated_record.test_output is not None
+    assert "2 failed, 5 passed" in updated_record.test_output
+
+    assert "[Automatic Rollback]" in updated_record.test_output
+    assert "Automatic rollback succeeded" in updated_record.test_output
+
+    assert "Automated tests failed" in updated_record.error_message
+    assert "Automatic rollback succeeded" in updated_record.error_message
+
+    assert calls["relative_path"] == "app/example.py"
+    assert calls["patch_diff"] == patch_diff
+    assert calls["repository_path"] == str(tmp_path)
+
+
+def test_approve_patch_automatic_rollback_after_timeout(
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    """测试自动测试超时后成功回滚补丁。"""
+
+    _, task, record, _ = create_review_ready_task(
+        db_session,
+        tmp_path,
+    )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.apply_patch",
+        lambda **kwargs: SimpleNamespace(
+            applied=True,
+            message="Patch applied successfully",
+        ),
+    )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.run_pytest",
+        lambda repository_path: SimpleNamespace(
+            passed=False,
+            command="python -m pytest -q",
+            output="Partial test output",
+            return_code=None,
+            timed_out=True,
+        ),
+    )
+
+    rollback_calls = []
+
+    def fake_rollback_patch(**kwargs):
+        rollback_calls.append(kwargs)
+
+        return SimpleNamespace(
+            applied=True,
+            message="Patch rolled back successfully",
+            stderr=None,
+        )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.rollback_patch",
+        fake_rollback_patch,
+    )
+
+    updated_task, updated_record = approve_patch_for_application(
+        db_session,
+        task.id,
+    )
+
+    assert updated_task.status == "failed"
+
+    assert updated_record.test_status == "timeout"
+
+    assert updated_record.rollback_status == "succeeded"
+
+    assert updated_record.rollback_message is not None
+
+    assert "Automatic rollback succeeded" in (
+        updated_record.rollback_message
+    )
+
+    assert "Partial test output" in updated_record.test_output
+
+    assert "Automatic rollback succeeded" in updated_record.test_output
+
+    assert "timed out" in updated_record.error_message.lower()
+
+    assert len(rollback_calls) == 1
+
+
+def test_approve_patch_automatic_rollback_failure(
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    """测试自动测试失败且自动回滚失败。"""
+
+    _, task, record, _ = create_review_ready_task(
+        db_session,
+        tmp_path,
+    )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.apply_patch",
+        lambda **kwargs: SimpleNamespace(
+            applied=True,
+            message="Patch applied successfully",
+        ),
+    )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.run_pytest",
+        lambda repository_path: SimpleNamespace(
+            passed=False,
+            command="python -m pytest -q",
+            output="1 failed",
+            return_code=1,
+            timed_out=False,
+        ),
+    )
+
+    def fake_rollback_patch(**kwargs):
+        return SimpleNamespace(
+            applied=False,
+            message="Patch rollback failed",
+            stderr="Patch does not apply cleanly",
+        )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.rollback_patch",
+        fake_rollback_patch,
+    )
+
+    updated_task, updated_record = approve_patch_for_application(
+        db_session,
+        task.id,
+    )
+
+    assert updated_task.status == "failed"
+
+    assert updated_record.test_status == "failed"
+
+    assert updated_record.rollback_status == "failed"
+
+    assert updated_record.rollback_message is not None
+
+    assert "Automatic rollback failed" in (
+        updated_record.rollback_message
+    )
+
+    assert "1 failed" in updated_record.test_output
+
+    assert "Automatic rollback failed" in updated_record.test_output
+
+    assert "Manual intervention is required" in updated_record.test_output
+
+    assert "Patch rollback failed" in updated_record.error_message
+
+    assert "Patch does not apply cleanly" in updated_record.error_message
+
+
+def test_approve_patch_automatic_rollback_exception(
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    """测试自动回滚过程中发生异常。"""
+
+    _, task, record, _ = create_review_ready_task(
+        db_session,
+        tmp_path,
+    )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.apply_patch",
+        lambda **kwargs: SimpleNamespace(
+            applied=True,
+            message="Patch applied successfully",
+        ),
+    )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.run_pytest",
+        lambda repository_path: SimpleNamespace(
+            passed=False,
+            command="python -m pytest -q",
+            output="1 failed",
+            return_code=1,
+            timed_out=False,
+        ),
+    )
+
+    def fake_rollback_patch(**kwargs):
+        raise RuntimeError("simulated rollback error")
+
+    monkeypatch.setattr(
+        "app.services.repair_service.rollback_patch",
+        fake_rollback_patch,
+    )
+
+    updated_task, updated_record = approve_patch_for_application(
+        db_session,
+        task.id,
+    )
+
+    assert updated_task.status == "failed"
+
+    assert updated_record.test_status == "failed"
+
+    assert updated_record.rollback_status == "failed"
+
+    assert updated_record.rollback_message is not None
+
+    assert "RuntimeError" in updated_record.rollback_message
+
+    assert "Automatic Rollback" in updated_record.test_output
+
+    assert "simulated rollback error" in updated_record.test_output
+
+    assert "RuntimeError" in updated_record.error_message
+
+    assert "Manual intervention is required" in updated_record.error_message
+
+
+def test_approve_patch_automatic_rollback_after_runner_exception(
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    """测试测试执行器发生异常后仍然能够自动回滚。"""
+
+    _, task, _, patch_diff = create_review_ready_task(
+        db_session,
+        tmp_path,
+    )
+
+    # 模拟补丁应用成功
+    monkeypatch.setattr(
+        "app.services.repair_service.apply_patch",
+        lambda **kwargs: SimpleNamespace(
+            applied=True,
+            message="Patch applied successfully",
+        ),
+    )
+
+    # 模拟测试执行器抛出异常
+    def fake_run_pytest(repository_path):
+        raise RuntimeError("simulated test runner error")
+
+    monkeypatch.setattr(
+        "app.services.repair_service.run_pytest",
+        fake_run_pytest,
+    )
+
+    # 记录回滚调用
+    rollback_calls = []
+
+    def fake_rollback_patch(**kwargs):
+        rollback_calls.append(kwargs)
+
+        return SimpleNamespace(
+            applied=True,
+            message="Patch rolled back successfully",
+            stderr=None,
+        )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.rollback_patch",
+        fake_rollback_patch,
+    )
+
+    # 执行人工批准流程
+    updated_task, updated_record = approve_patch_for_application(
+        db_session,
+        task.id,
+    )
+
+    # 1. 检查任务状态
+    assert updated_task.status == "failed"
+
+    # 2. 检查测试状态
+    assert updated_record.test_status == "failed"
+
+    assert updated_record.rollback_status == "succeeded"
+
+    assert updated_record.rollback_message is not None
+
+    assert "Automatic rollback succeeded" in (
+        updated_record.rollback_message
+    )
+
+    # 3. 检查测试执行异常是否被记录
+    assert "runner exception" in updated_record.test_command
+
+    assert "Test runner raised an unexpected exception" in (
+        updated_record.test_output
+    )
+
+    assert "RuntimeError: simulated test runner error" in (
+        updated_record.test_output
+    )
+
+    # 4. 检查自动回滚是否成功
+    assert "[Automatic Rollback]" in updated_record.test_output
+
+    assert "Automatic rollback succeeded" in (
+        updated_record.test_output
+    )
+
+    # 5. 检查错误信息
+    assert "Automated test execution failed unexpectedly" in (
+        updated_record.error_message
+    )
+
+    assert "RuntimeError" in updated_record.error_message
+
+    assert "Automatic rollback succeeded" in (
+        updated_record.error_message
+    )
+
+    # 6. 检查回滚函数确实被调用一次
+    assert len(rollback_calls) == 1
+
+    assert rollback_calls[0]["relative_path"] == "app/example.py"
+
+    assert rollback_calls[0]["patch_diff"] == patch_diff
+
+    assert rollback_calls[0]["repository_path"] == str(tmp_path)
+
+
+def test_approve_patch_automatic_rollback_restores_real_file(
+    db_session,
+    tmp_path,
+):
+    """真实验证测试失败后，自动回滚能够恢复源码。"""
+
+    import subprocess
+
+    # 1. 创建待审核修复任务
+    _, task, _, patch_diff = create_review_ready_task(
+        db_session,
+        tmp_path,
+    )
+
+    # 2. 创建真实目标源码
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+
+    source_file = app_dir / "example.py"
+    source_file.write_bytes(b'print("old")\n')
+
+    # 3. 创建一个故意失败的测试
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+
+    failure_test = tests_dir / "test_failure.py"
+
+    failure_test.write_bytes(
+        b"def test_intentional_failure():\n"
+        b'    assert False, "intentional failure"\n'
+    )
+
+    # 4. 初始化真实 Git 仓库
+    git_commands = [
+        ["git", "init", "-q"],
+        ["git", "config", "core.autocrlf", "false"],
+        ["git", "config", "user.name", "CodeFix Test"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "add", "-A"],
+        ["git", "commit", "-m", "initial commit"],
+    ]
+
+    for command in git_commands:
+        subprocess.run(
+            command,
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+        )
+
+    # 5. 执行真实修复审批流程
+    # 不 Mock apply_patch、run_pytest 和 rollback_patch
+    updated_task, updated_record = approve_patch_for_application(
+        db_session,
+        task.id,
+    )
+
+    # 6. 检查补丁确实被自动回滚
+    assert updated_task.status == "failed"
+    assert updated_record.test_status == "failed"
+
+    assert updated_record.rollback_status == "succeeded"
+
+    assert updated_record.rollback_message is not None
+
+    assert "Automatic rollback succeeded" in (
+        updated_record.rollback_message
+    )
+
+    assert source_file.read_bytes() == b'print("old")\n'
+
+    # 7. 检查测试失败日志
+    assert "intentional failure" in updated_record.test_output
+
+    # 8. 检查自动回滚日志
+    assert "[Automatic Rollback]" in updated_record.test_output
+
+    assert "Automatic rollback succeeded" in (
+        updated_record.test_output
+    )
+
+    # 9. 检查 Git 工作区中的目标文件已经恢复
+    git_diff = subprocess.run(
+        ["git", "diff", "--quiet", "--", "app/example.py"],
+        cwd=tmp_path,
+        check=False,
+    )
+
+    assert git_diff.returncode == 0

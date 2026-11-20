@@ -110,3 +110,16 @@ class RepositoryDiagnosis(BaseModel):
     summary: str = Field(
         min_length=1,
     )
+
+class ProblemDiagnosisRequest(BaseModel):
+    """用户问题驱动诊断请求模型。"""
+
+    model_config = ConfigDict(
+        str_strip_whitespace=True,
+    )
+
+    problem_description: str = Field(
+        min_length=1,
+        max_length=5000,
+        description="用户描述的 Bug 现象",
+    )

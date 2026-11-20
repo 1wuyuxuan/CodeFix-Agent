@@ -47,6 +47,7 @@ def validate_patch(
     relative_path: str,
     patch_diff: str,
     timeout_seconds: float = 10.0,
+    reverse: bool = False,
 ) -> PatchValidationResult:
     """
     验证代码补丁是否可以安全应用。
@@ -230,30 +231,49 @@ def validate_patch(
                 message="Patch modifies an unexpected file",
             )
 
-        # 5. 真正检查补丁是否可以应用
+        # 5. 检查补丁能否安全应用或撤销
+        check_args = ["apply"]
+
+        if reverse:
+            check_args.append("--reverse")
+
+        check_args.extend([
+            "--check",
+            "--whitespace=error",
+        ])
+
         check_result = run_git(
-            [
-                "apply",
-                "--check",
-                "--whitespace=error",
-            ],
+            check_args,
             patch_diff,
         )
 
         if check_result.returncode != 0:
+            message = (
+                "Patch cannot be reversed cleanly"
+                if reverse
+                else "Patch cannot be applied cleanly"
+            )
+
             return PatchValidationResult(
                 valid=False,
                 target_file=normalized_path,
-                message="Patch cannot be applied cleanly",
+                message=message,
                 stderr=check_result.stderr.strip(),
             )
 
         # 6. 验证通过
+        message = (
+            "Patch can be reversed cleanly"
+            if reverse
+            else "Patch can be applied cleanly"
+        )
+
         return PatchValidationResult(
             valid=True,
             target_file=normalized_path,
-            message="Patch can be applied cleanly",
+            message=message,
         )
+
 
     except subprocess.TimeoutExpired:
         return PatchValidationResult(
@@ -268,3 +288,28 @@ def validate_patch(
             target_file=normalized_path,
             message="Git executable not found",
         )
+
+
+def validate_reverse_patch(
+    repository_path: str | Path,
+    relative_path: str,
+    patch_diff: str,
+    timeout_seconds: float = 10.0,
+) -> PatchValidationResult:
+    """
+    检查已经应用的补丁能否安全撤销。
+
+    1. 检查仓库和目标文件路径。
+    2. 检查补丁涉及的文件。
+    3. 使用 git apply --reverse --check
+       检查反向补丁能否应用。
+    4. 不修改任何源码。
+    """
+
+    return validate_patch(
+        repository_path=repository_path,
+        relative_path=relative_path,
+        patch_diff=patch_diff,
+        timeout_seconds=timeout_seconds,
+        reverse=True,
+    )

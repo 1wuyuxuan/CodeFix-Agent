@@ -6,6 +6,7 @@ import pytest
 from app.services.patch_validator import (
     PatchValidationResult,
     validate_patch,
+    validate_reverse_patch,
 )
 
 
@@ -294,3 +295,87 @@ def test_validate_patch_invalid_timeout(tmp_path):
             VALID_PATCH,
             timeout_seconds=0,
         )
+
+
+def test_validate_patch_rejects_symlink_outside_repository(
+    tmp_path,
+):
+    """测试拒绝指向仓库外部的符号链接。"""
+
+    root = create_git_repo(tmp_path)
+
+    outside_file = tmp_path / "outside.py"
+    outside_file.write_text(
+        "print('outside')\n",
+        encoding="utf-8",
+    )
+
+    symlink_file = root / "linked.py"
+
+    try:
+        symlink_file.symlink_to(outside_file)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(
+            f"Symbolic links unavailable: {exc}"
+        )
+
+    result = validate_patch(
+        root,
+        "linked.py",
+        VALID_PATCH,
+    )
+
+    assert result.valid is False
+    assert result.message == (
+        "Target file is outside the repository"
+    )
+
+def test_validate_reverse_patch_success(tmp_path):
+    """测试已经应用的补丁能够通过反向验证。"""
+
+    root = create_git_repo(tmp_path)
+
+    # 先真正应用补丁
+    subprocess.run(
+        ["git", "apply"],
+        cwd=root,
+        input=VALID_PATCH.encode("utf-8"),
+        check=True,
+        capture_output=True,
+    )
+
+    source = root / "sample.py"
+    original_content = source.read_bytes()
+
+    # 验证是否可以安全撤销
+    result = validate_reverse_patch(
+        root,
+        "sample.py",
+        VALID_PATCH,
+    )
+
+    assert result.valid is True
+    assert result.target_file == "sample.py"
+    assert result.message == "Patch can be reversed cleanly"
+
+    # 验证检查过程没有修改源码
+    assert source.read_bytes() == original_content
+
+def test_validate_reverse_patch_rejects_unapplied_patch(
+    tmp_path,
+):
+    """测试尚未应用的补丁不能进行反向撤销。"""
+
+    root = create_git_repo(tmp_path)
+
+    result = validate_reverse_patch(
+        root,
+        "sample.py",
+        VALID_PATCH,
+    )
+
+    assert result.valid is False
+
+    assert result.message == (
+        "Patch cannot be reversed cleanly"
+    )

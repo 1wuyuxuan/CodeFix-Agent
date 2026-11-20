@@ -20,6 +20,8 @@ from app.schemas.repair_record import RepairRecordRead
 from app.schemas.repair import (
     RepairAttemptFinish,
     RepairAttemptResponse,
+    RepairReviewReject,
+    RepairPatchSubmit,
 )
 
 from app.services.repair_service import (
@@ -31,12 +33,16 @@ from app.services.repair_service import (
     start_repair_attempt,
     finish_repair_attempt,
     list_repair_records,
+    submit_patch_for_review,
+    get_pending_review,
+    approve_patch_for_application,
+    reject_patch_review,
     RepositoryNotFoundError,
     RepairTaskNotFoundError,
     RepairRecordNotFoundError,
     InvalidRepairTaskStateError,
+    PatchApplicationError,
 )
-
 
 router = APIRouter(
     prefix="/api/v1/repair-tasks",
@@ -283,5 +289,202 @@ def read_repair_records(
     except RepairTaskNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+
+# 9. 提交补丁进行人工审核
+@router.post(
+    "/{repair_task_id}/submit-review",
+    response_model=RepairAttemptResponse,
+)
+def submit_repair_patch_for_review(
+    repair_task_id: int,
+    review_in: RepairPatchSubmit,
+    db: Session = Depends(get_db),
+):
+    try:
+        task, record = submit_patch_for_review(
+            db=db,
+            repair_task_id=repair_task_id,
+            repair_record_id=review_in.repair_record_id,
+            diagnosis=review_in.diagnosis,
+            patch_diff=review_in.patch_diff,
+            root_cause=review_in.root_cause,
+        )
+
+        return {
+            "task": task,
+            "record": record,
+        }
+
+    except RepairTaskNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    except RepairRecordNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    except InvalidRepairTaskStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+# 10. 查询待审核补丁
+@router.get(
+    "/{repair_task_id}/review",
+    response_model=RepairAttemptResponse,
+)
+def read_pending_repair_review(
+    repair_task_id: int,
+    db: Session = Depends(get_db),
+):
+    try:
+        task, record = get_pending_review(
+            db,
+            repair_task_id,
+        )
+
+        return {
+            "task": task,
+            "record": record,
+        }
+
+    except RepairTaskNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    except RepairRecordNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    except InvalidRepairTaskStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+# 9. 人工批准补丁并应用
+@router.post(
+    "/{repair_task_id}/approve",
+    response_model=RepairAttemptResponse,
+)
+def approve_repair_patch(
+    repair_task_id: int,
+    db: Session = Depends(get_db),
+):
+    try:
+        task, record = approve_patch_for_application(
+            db,
+            repair_task_id,
+        )
+
+        return {
+            "task": task,
+            "record": record,
+        }
+
+    except RepairTaskNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    except RepositoryNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    except RepairRecordNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    except InvalidRepairTaskStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    except PatchApplicationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+
+# 10. 人工拒绝补丁
+@router.post(
+    "/{repair_task_id}/reject",
+    response_model=RepairAttemptResponse,
+)
+def reject_repair_patch(
+    repair_task_id: int,
+    review_in: RepairReviewReject,
+    db: Session = Depends(get_db),
+):
+    try:
+        task, record = reject_patch_review(
+            db,
+            repair_task_id,
+            review_in.reason,
+        )
+
+        return {
+            "task": task,
+            "record": record,
+        }
+
+    except RepairTaskNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    except RepairRecordNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    except InvalidRepairTaskStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
         ) from exc

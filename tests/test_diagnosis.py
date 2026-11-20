@@ -351,3 +351,81 @@ def test_external_client_not_closed_after_error(
         )
 
     assert client.closed is False
+
+def test_diagnose_repository_with_problem_context(
+    monkeypatch,
+    tmp_path,
+):
+    """测试问题检索上下文能够传递到 Prompt Builder。"""
+
+    setup_pipeline(monkeypatch, tmp_path)
+
+    captured = {}
+
+    def fake_build_prompt(
+        path,
+        max_chars,
+        problem_context=None,
+    ):
+        captured["problem_context"] = problem_context
+
+        return {
+            "system_prompt": "代码诊断助手",
+            "user_prompt": "结合用户问题分析代码",
+            "metadata": {
+                "max_chars": max_chars,
+            },
+        }
+
+    monkeypatch.setattr(
+        diagnosis_service,
+        "build_repository_diagnosis_prompt",
+        fake_build_prompt,
+    )
+
+    problem_context = {
+        "problem_description": "登录功能出现异常",
+        "problem_summary": "用户登录验证失败",
+        "search_terms": [
+            "login",
+            "authentication",
+        ],
+        "retrieval": {
+            "matched_files": [
+                {
+                    "file": "app/auth.py",
+                }
+            ],
+            "candidate_functions": [
+                {
+                    "name": "login_user",
+                }
+            ],
+            "related_functions": [],
+            "retrieval_summary": {},
+        },
+    }
+
+    client = FakeLLMClient(
+        response=make_llm_response(
+            make_diagnosis_content()
+        )
+    )
+
+    diagnosis_service.diagnose_repository(
+        repository_path=tmp_path,
+        llm_client=client,
+        problem_context=problem_context,
+    )
+
+    assert captured["problem_context"] is problem_context
+
+    assert client.generate_kwargs["system_prompt"] == (
+        "代码诊断助手"
+    )
+
+    assert client.generate_kwargs["user_prompt"] == (
+        "结合用户问题分析代码"
+    )
+
+    assert client.closed is False

@@ -3,6 +3,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from typing import Literal
 
 class RepairRecordCreate(BaseModel):
     """创建修复过程记录的内部模型。"""
@@ -32,6 +33,10 @@ class RepairRecordCreate(BaseModel):
 
     test_status: str = "not_run"
 
+    rollback_status: str = "not_attempted"
+
+    rollback_message: str | None = None
+
     error_message: str | None = None
 
 
@@ -56,6 +61,9 @@ class RepairRecordRead(BaseModel):
     test_command: str | None
     test_output: str | None
     test_status: str
+
+    rollback_status: str
+    rollback_message: str | None
 
     error_message: str | None
 
