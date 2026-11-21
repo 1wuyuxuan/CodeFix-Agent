@@ -898,3 +898,63 @@ def analyze(text: str, code_blocks: list[str]):
 
     assert call["receiver_type"] == "str"
     assert call["resolution_method"] == "builtin_method"
+
+
+def test_reassignment_to_unknown_expression_clears_previous_type(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze():
+    value = Path("file.txt")
+    value = unknown_factory()
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert "value" not in call["caller_variable_types"]
+    assert call["resolution_method"] == "unresolved_attribute_call"
+
+
+def test_rhs_calls_use_previous_variable_type(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze():
+    value = Path("file.txt")
+    value = unknown_factory(value.exists())
+""",
+    )
+
+    result = analyze_repository_dependencies(
+        tmp_path
+    )
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["receiver_type"] == "Path"
+    assert (
+        call["resolution_method"]
+        == "external_instance_method"
+    )

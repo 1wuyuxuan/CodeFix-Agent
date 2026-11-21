@@ -1184,7 +1184,9 @@ class _VariableTypeCollector(ast.NodeVisitor):
         if node.value is not None:
             self.visit(node.value)
 
+
     def visit_Assign(self, node: ast.Assign):
+        # 1. 推断新赋值表达式的类型
         type_name = _infer_expression_type(
             node.value,
             self.types,
@@ -1192,6 +1194,7 @@ class _VariableTypeCollector(ast.NodeVisitor):
             self.class_field_types,
         )
 
+        # 2. 推断容器元素类型
         item_type = _infer_iterable_item_type(
             node.value,
             self.types,
@@ -1201,6 +1204,7 @@ class _VariableTypeCollector(ast.NodeVisitor):
             self.class_field_item_types,
         )
 
+        # 3. 推断字典 Value 类型
         dict_value_types = []
 
         depth = 1
@@ -1220,45 +1224,59 @@ class _VariableTypeCollector(ast.NodeVisitor):
             dict_value_types.append(value_type)
             depth += 1
 
-        if type_name:
-            for target in node.targets:
-                target_name = self._target_name(target)
-
-                if (
-                    target_name
-                    and target_name not in self.annotated_names
-                ):
-                    self.types.pop(
-                        f"{target_name}[]",
-                        None,
-                    )
-
-                    # 清理原有字典 Value 类型，避免变量重新赋值后残留旧类型
-                    depth = 1
-
-                    while True:
-                        key = f"{target_name}" + "{}" * depth
-
-                        if key not in self.types:
-                            break
-
-                        self.types.pop(key)
-                        depth += 1
-
-                    self._record(target, type_name)
-
-                    if item_type:
-                        self.types[f"{target_name}[]"] = item_type
-
-                    for depth, value_type in enumerate(
-                            dict_value_types,
-                            start=1,
-                    ):
-                        self.types[
-                            f"{target_name}" + "{}" * depth
-                            ] = value_type
-
+        # 先分析右侧表达式，保留赋值前的变量类型
         self.visit(node.value)
+
+        # 4. 处理赋值目标
+        for target in node.targets:
+            target_name = self._target_name(target)
+
+            if not target_name:
+                continue
+
+            # 显式类型注解优先保留
+            if target_name in self.annotated_names:
+                continue
+
+            # 5. 清理旧的变量类型
+            self.types.pop(target_name, None)
+
+            # 清理旧的容器元素类型
+            self.types.pop(
+                f"{target_name}[]",
+                None,
+            )
+
+            # 清理旧的字典 Value 类型，包括嵌套字典
+            dict_prefix = f"{target_name}" + "{}"
+
+            for key in list(self.types):
+                if key.startswith(dict_prefix):
+                    self.types.pop(key, None)
+
+            # 6. 如果新表达式无法推断类型，
+            # 保持未知状态，不继承旧类型
+            if type_name is None:
+                continue
+
+            # 7. 记录新的变量类型
+            self._record(target, type_name)
+
+            # 8. 记录新的容器元素类型
+            if item_type:
+                self.types[f"{target_name}[]"] = item_type
+
+            # 9. 记录新的字典 Value 类型
+            for depth, value_type in enumerate(
+                dict_value_types,
+                start=1,
+            ):
+                self.types[
+                    f"{target_name}" + "{}" * depth
+                ] = value_type
+
+
+
 
     def visit_NamedExpr(self, node: ast.NamedExpr):
         type_name = _infer_expression_type(
