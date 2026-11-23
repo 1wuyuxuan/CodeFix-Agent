@@ -2211,3 +2211,177 @@ def outer():
         item["file"]
         for item in call["candidate_targets"]
     } == {"pkg/two.py"}
+
+def test_multi_level_inherited_method_is_resolved(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+class A:
+    def run(self):
+        return True
+
+class B(A):
+    pass
+
+class C(B):
+    def call(self):
+        self.run()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "self.run"
+    )
+
+    assert call["resolution_method"] == "inherited_method"
+    assert call["candidate_targets"][0]["qualified_name"] == "A.run"
+
+def test_multiple_inheritance_resolves_method(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+class A:
+    def run(self):
+        return "A"
+
+class B:
+    def execute(self):
+        return "B"
+
+class C(A, B):
+    def call(self):
+        self.execute()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "self.execute"
+    )
+
+    assert call["resolution_method"] == "inherited_method"
+    assert call["candidate_targets"][0]["qualified_name"] == "B.execute"
+
+def test_multiple_inheritance_respects_mro(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+class A:
+    def run(self):
+        return "A"
+
+class B:
+    def run(self):
+        return "B"
+
+class C(A, B):
+    def call(self):
+        self.run()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "self.run"
+    )
+
+    assert call["resolution_method"] == "inherited_method"
+    assert len(call["candidate_targets"]) == 1
+    assert call["candidate_targets"][0]["qualified_name"] == "A.run"
+
+
+def test_diamond_inheritance_resolves_method(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+class A:
+    def run(self):
+        return "A"
+
+class B(A):
+    pass
+
+class C(A):
+    pass
+
+class D(B, C):
+    def call(self):
+        self.run()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "self.run"
+    )
+
+    assert call["resolution_method"] == "inherited_method"
+    assert len(call["candidate_targets"]) == 1
+    assert call["candidate_targets"][0]["qualified_name"] == "A.run"
+
+
+
+def test_super_method_call_is_resolved(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+class A:
+    def run(self):
+        return "A"
+
+class B(A):
+    def run(self):
+        return super().run()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "super.run"
+    )
+
+    print("\n========== SUPER METHOD DEBUG ==========")
+    print("Call:", call["call_name"])
+    print("Resolution:", call["resolution_method"])
+    print("Candidates:", call["candidate_targets"])
+
+    print("Caller context:", {
+        "caller_class": call.get("caller_class"),
+        "caller_name": call.get("caller_name"),
+        "caller_qualified_name": call.get("caller_qualified_name"),
+        "caller_function_scopes": call.get("caller_function_scopes"),
+    })
+
+    print("Class definitions:", [
+        {
+            "name": item.get("name"),
+            "qualified_name": item.get("qualified_name"),
+            "file": item.get("file"),
+            "base_names": item.get("base_names"),
+        }
+        for item in result["definitions"]
+        if item.get("kind") == "class"
+    ])
+
+    assert call["resolution_method"] == "inherited_method"
+
+    assert (
+        call["candidate_targets"][0]["qualified_name"]
+        == "A.run"
+    )

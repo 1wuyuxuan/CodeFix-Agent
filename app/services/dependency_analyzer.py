@@ -4072,6 +4072,15 @@ class DefinitionCollector(ast.NodeVisitor):
                 None,
             )
 
+            # 提前记录是否为零参数 super() 调用。
+            is_zero_arg_super_call = (
+                    isinstance(receiver_node, ast.Call)
+                    and isinstance(receiver_node.func, ast.Name)
+                    and receiver_node.func.id == "super"
+                    and not receiver_node.args
+                    and not receiver_node.keywords
+            )
+
             call_node = call_data.pop(
                 "_call_node",
                 None,
@@ -4119,6 +4128,10 @@ class DefinitionCollector(ast.NodeVisitor):
                 )
 
             call_data["receiver_type"] = receiver_type
+
+            call_data["_is_zero_arg_super_call"] = (
+                is_zero_arg_super_call
+            )
 
             self.call_sites.append({
                 **call_data,
@@ -4488,6 +4501,69 @@ def resolve_call_targets(
     )
 
     if is_attribute_call:
+
+        # 特殊处理零参数 super().method() 调用
+        if call.get("_is_zero_arg_super_call"):
+
+            caller_class = call.get("caller_class")
+            caller_file = call.get("caller_file")
+
+            if caller_class:
+                current_class_candidates = [
+                    item
+                    for item in definitions_by_name.get(
+                        caller_class, []
+                    )
+                    if (
+                            item["kind"] == "class"
+                            and item["file"] == caller_file
+                    )
+                ]
+
+                for class_definition in current_class_candidates:
+                    inherited_candidates = (
+                        _find_inherited_methods(
+                            class_definition,
+                            target_name,
+                            definitions_by_name,
+                        )
+                    )
+
+                    if inherited_candidates:
+                        return (
+                            inherited_candidates,
+                            "inherited_method",
+                        )
+            caller_class = call.get("caller_class")
+            caller_file = call.get("caller_file")
+
+            if caller_class:
+                current_class_candidates = [
+                    item
+                    for item in definitions_by_name.get(
+                        caller_class, []
+                    )
+                    if (
+                        item["kind"] == "class"
+                        and item["file"] == caller_file
+                    )
+                ]
+
+                for class_definition in current_class_candidates:
+                    inherited_candidates = (
+                        _find_inherited_methods(
+                            class_definition,
+                            target_name,
+                            definitions_by_name,
+                        )
+                    )
+
+                    if inherited_candidates:
+                        return (
+                            inherited_candidates,
+                            "inherited_method",
+                        )
+
 
         # 处理接收对象是复杂表达式的调用
         # 例如 text[:1].isupper() 和 "\n".join(lines)
