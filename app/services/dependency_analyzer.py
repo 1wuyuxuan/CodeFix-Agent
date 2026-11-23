@@ -5,6 +5,7 @@ from collections import defaultdict
 from importlib.util import resolve_name
 from pathlib import Path
 
+from dataclasses import dataclass
 
 EXCLUDED_DIRS = {
     ".git",
@@ -1082,6 +1083,116 @@ def _infer_dict_value_type(
     return None
 
 
+@dataclass
+class _FlowExitState:
+    """记录一条控制流退出路径的状态。"""
+
+    kind: str
+    types: dict[str, str]
+    annotated_names: set[str]
+    exception_type: str | None = None
+
+
+def _exception_handler_match(
+    exception_type: str | None,
+    handler_type: ast.expr | None,
+) -> bool | None:
+    """
+    判断异常是否可能被当前 except 分支捕获。
+
+    True：确定可以捕获
+    False：确定不能捕获
+    None：暂时无法确定
+    """
+
+    # 不指定异常类型的 except 可以捕获所有异常
+    if handler_type is None:
+        return True
+
+    if not exception_type:
+        return None
+
+    # 支持 except (TypeError, ValueError)
+    if isinstance(handler_type, ast.Tuple):
+        handler_nodes = handler_type.elts
+    else:
+        handler_nodes = [handler_type]
+
+    handler_names = []
+
+    for handler_node in handler_nodes:
+        name = get_call_name(handler_node)
+
+        if name:
+            handler_names.append(name)
+
+    if not handler_names:
+        return None
+
+    raised_name = exception_type.rsplit(".", 1)[-1]
+
+    raised_is_builtin = (
+        "." not in exception_type
+        or exception_type.startswith("builtins.")
+    )
+
+    raised_class = (
+        getattr(builtins, raised_name, None)
+        if raised_is_builtin
+        else None
+    )
+
+    # 自定义异常暂时优先进行名称匹配
+    if raised_name in {
+        name.rsplit(".", 1)[-1]
+        for name in handler_names
+    }:
+        return True
+
+    # 所有正常执行到 raise 的异常都属于 BaseException
+    if "BaseException" in handler_names:
+        return True
+
+    if not (
+        isinstance(raised_class, type)
+        and issubclass(raised_class, BaseException)
+    ):
+        return None
+
+    has_unknown_handler = False
+
+    for handler_name in handler_names:
+
+        handler_short_name = handler_name.rsplit(
+            ".",
+            1,
+        )[-1]
+
+        handler_is_builtin = (
+            "." not in handler_name
+            or handler_name.startswith("builtins.")
+        )
+
+        handler_class = (
+            getattr(builtins, handler_short_name, None)
+            if handler_is_builtin
+            else None
+        )
+
+        if not (
+            isinstance(handler_class, type)
+            and issubclass(handler_class, BaseException)
+        ):
+            has_unknown_handler = True
+            continue
+
+        if issubclass(raised_class, handler_class):
+            return True
+
+    if has_unknown_handler:
+        return None
+
+    return False
 
 
 class _VariableTypeCollector(ast.NodeVisitor):
@@ -1096,13 +1207,40 @@ class _VariableTypeCollector(ast.NodeVisitor):
         function_return_item_types: dict[str, str] | None = None,
         class_field_types: dict[str, dict[str, str]] | None = None,
         class_field_item_types: dict[tuple[str, str], str] | None = None,
+        import_info: dict | None = None,
     ):
         self.types: dict[str, str] = dict(
             initial_types or {}
         )
 
+        # 保存当前作用域的导入信息，用于解析异常类型
+        self.import_info = import_info or _empty_import_info()
+
         # 保存每个函数调用的接收对象类型
         self.call_receiver_types: dict[int, str | None] = {}
+
+        # 保存每层循环中 break 发生时的变量类型状态
+        self.loop_break_states: list[
+            list[tuple[dict[str, str], set[str]]]
+        ] = []
+
+        # 保存每层循环中 continue 发生时的变量类型状态
+        self.loop_continue_states: list[
+            list[tuple[dict[str, str], set[str]]]
+        ] = []
+
+        # 保存每层 try 语句中的控制流退出状态
+        self.flow_exit_state_stack: list[
+            list[_FlowExitState]
+        ] = []
+
+        # 记录每层 try 进入时的循环嵌套深度
+        self.try_loop_depth_stack: list[int] = []
+
+        # 保存每个函数调用发生时的变量类型
+        self.call_variable_types: dict[
+            int, dict[str, str]
+        ] = {}
 
         self.annotated_names: set[str] = set()
 
@@ -1123,7 +1261,7 @@ class _VariableTypeCollector(ast.NodeVisitor):
         ] = dict(class_field_item_types or {})
 
     def visit_Call(self, node: ast.Call):
-        """记录函数调用接收对象的类型。"""
+        """记录函数调用发生时的接收对象类型和变量类型。"""
 
         if isinstance(node.func, ast.Attribute):
             receiver_type = _infer_expression_type(
@@ -1135,6 +1273,13 @@ class _VariableTypeCollector(ast.NodeVisitor):
 
             self.call_receiver_types[id(node)] = receiver_type
 
+        # 在参数表达式执行前保存变量类型。
+        # 因为 Python 会先确定调用对象，再计算参数。
+        self.call_variable_types[id(node)] = dict(
+            self.types
+        )
+
+        # 遍历函数表达式和参数，处理嵌套调用及 NamedExpr。
         self.generic_visit(node)
 
     @staticmethod
@@ -1275,10 +1420,10 @@ class _VariableTypeCollector(ast.NodeVisitor):
                     f"{target_name}" + "{}" * depth
                 ] = value_type
 
-
-
-
     def visit_NamedExpr(self, node: ast.NamedExpr):
+        """处理海象运算符，并及时更新变量类型。"""
+
+        # 1. 推断右侧表达式的类型
         type_name = _infer_expression_type(
             node.value,
             self.types,
@@ -1286,12 +1431,351 @@ class _VariableTypeCollector(ast.NodeVisitor):
             self.class_field_types,
         )
 
-        if type_name:
-            self._record(node.target, type_name)
+        # 2. 推断容器元素类型
+        item_type = _infer_iterable_item_type(
+            node.value,
+            self.types,
+            self.function_return_types,
+            self.function_return_item_types,
+            self.class_field_types,
+            self.class_field_item_types,
+        )
 
+        # 3. 推断字典 Value 类型
+        dict_value_types = []
+        depth = 1
+
+        while True:
+            value_type = _infer_dict_value_type(
+                node.value,
+                self.types,
+                self.function_return_types,
+                self.class_field_types,
+                depth,
+            )
+
+            if value_type is None:
+                break
+
+            dict_value_types.append(value_type)
+            depth += 1
+
+        # 4. 先分析右侧表达式
+        # 保留赋值发生前的变量类型，正确处理嵌套调用
         self.visit(node.value)
 
+        # 5. 获取赋值目标
+        target_name = self._target_name(node.target)
+
+        if not target_name:
+            return
+
+        # 显式类型注解优先保留
+        if target_name in self.annotated_names:
+            return
+
+        # 6. 清理旧的变量类型
+        self.types.pop(target_name, None)
+
+        # 清理旧的容器元素类型
+        self.types.pop(
+            f"{target_name}[]",
+            None,
+        )
+
+        # 清理旧的字典 Value 类型
+        dict_prefix = f"{target_name}" + "{}"
+
+        for key in list(self.types):
+            if key.startswith(dict_prefix):
+                self.types.pop(key, None)
+
+        # 7. 新表达式无法推断时，保持未知状态
+        if type_name is None:
+            return
+
+        # 8. 记录新的变量类型
+        self._record(node.target, type_name)
+
+        # 9. 记录新的容器元素类型
+        if item_type:
+            self.types[f"{target_name}[]"] = item_type
+
+        # 10. 记录新的字典 Value 类型
+        for depth, value_type in enumerate(
+                dict_value_types,
+                start=1,
+        ):
+            self.types[
+                f"{target_name}" + "{}" * depth
+                ] = value_type
+
+    def _merge_loop_exit_states(
+            self,
+            break_states: list[
+                tuple[dict[str, str], set[str]]
+            ],
+            include_normal_exit: bool = True,
+    ):
+        """合并正常结束和 break 退出时的变量类型。"""
+
+        type_states = []
+        annotation_states = []
+
+        # 加入正常结束循环后的状态
+        if include_normal_exit:
+            type_states.append(self.types.copy())
+            annotation_states.append(
+                self.annotated_names.copy()
+            )
+
+        # 加入 break 发生时的状态
+        for types, names in break_states:
+            type_states.append(types)
+            annotation_states.append(names)
+
+        if not type_states:
+            return
+
+        # 只保留所有退出路径中类型一致的变量
+        merged_types = type_states[0].copy()
+
+        for state in type_states[1:]:
+            merged_types = {
+                name: type_name
+                for name, type_name in merged_types.items()
+                if state.get(name) == type_name
+            }
+
+        self.types = merged_types
+
+        # 合并显式类型注解
+        merged_annotations = annotation_states[0].copy()
+
+        for names in annotation_states[1:]:
+            merged_annotations.intersection_update(names)
+
+        self.annotated_names = merged_annotations
+
+    def _record_flow_exit(
+            self,
+            kind: str,
+            exception_type: str | None = None,
+    ) -> bool:
+        """记录当前 try 作用域中的控制流退出状态。"""
+
+        if not self.flow_exit_state_stack:
+            return False
+
+        # break 和 continue 需要判断当前 try 与循环的嵌套关系。
+        if kind in {"break", "continue"}:
+            if not self.try_loop_depth_stack:
+                return False
+
+            current_loop_depth = len(
+                self.loop_break_states
+            )
+
+            current_try_loop_depth = (
+                self.try_loop_depth_stack[-1]
+            )
+
+            # 如果当前循环比 try 进入时更深，
+            # 说明这个循环位于 try 内部。
+            # break / continue 应当先由当前循环处理。
+            if current_loop_depth != current_try_loop_depth:
+                return False
+
+        self.flow_exit_state_stack[-1].append(
+            _FlowExitState(
+                kind=kind,
+                types=self.types.copy(),
+                annotated_names=self.annotated_names.copy(),
+                exception_type=exception_type,
+            )
+        )
+
+        return True
+
+    def visit_Break(self, node: ast.Break):
+        """记录 break 发生时的变量类型状态。"""
+
+        # 如果处于 try 中，先记录退出状态。
+        # 等 finally 执行完毕后，再更新循环状态。
+        if self._record_flow_exit("break"):
+            return True
+
+        if self.loop_break_states:
+            self.loop_break_states[-1].append(
+                (
+                    self.types.copy(),
+                    self.annotated_names.copy(),
+                )
+            )
+
+        return True
+
+    def visit_Continue(self, node: ast.Continue):
+        """记录 continue 发生时的变量类型状态。"""
+
+        if self._record_flow_exit("continue"):
+            return True
+
+        if self.loop_continue_states:
+            self.loop_continue_states[-1].append(
+                (
+                    self.types.copy(),
+                    self.annotated_names.copy(),
+                )
+            )
+
+        return True
+
+    def visit_Return(self, node: ast.Return):
+        """处理 return，终止当前执行路径。"""
+
+        # 先分析 return 表达式
+        self.generic_visit(node)
+
+        self._record_flow_exit("return")
+
+        return True
+
+    def visit_Raise(self, node: ast.Raise):
+        """处理 raise，终止当前执行路径。"""
+
+        # 先分析异常表达式
+        self.generic_visit(node)
+
+        exception_type = None
+
+        if node.exc is not None:
+            if isinstance(node.exc, ast.Call):
+                exception_type = get_call_name(
+                    node.exc.func
+                )
+            else:
+                exception_name = get_call_name(
+                    node.exc
+                )
+
+                if exception_name:
+                    exception_type = self.types.get(
+                        exception_name,
+                        exception_name,
+                    )
+
+        self._record_flow_exit(
+            "raise",
+            exception_type=exception_type,
+        )
+
+        return True
+
+    def _record_unreachable_calls(self, node: ast.AST):
+        """记录不可达代码中的调用点，但不修改变量类型。"""
+
+        nested_scopes = (
+            ast.FunctionDef,
+            ast.AsyncFunctionDef,
+            ast.ClassDef,
+            ast.Lambda,
+        )
+
+        if isinstance(node, nested_scopes):
+            return
+
+        stack = [node]
+
+        while stack:
+            current = stack.pop()
+
+            # 不进入嵌套作用域
+            if current is not node and isinstance(
+                current,
+                nested_scopes,
+            ):
+                continue
+
+            if isinstance(current, ast.Call):
+
+                if isinstance(current.func, ast.Attribute):
+                    receiver_type = _infer_expression_type(
+                        current.func.value,
+                        self.types,
+                        self.function_return_types,
+                        self.class_field_types,
+                    )
+
+                    self.call_receiver_types[id(current)] = (
+                        receiver_type
+                    )
+
+                self.call_variable_types[id(current)] = dict(
+                    self.types
+                )
+
+            stack.extend(ast.iter_child_nodes(current))
+
+    def _visit_statements(
+            self,
+            statements: list[ast.stmt],
+    ) -> bool:
+        """按执行顺序遍历语句，并记录不可达代码中的调用点。"""
+
+        for index, statement in enumerate(statements):
+            terminated = self.visit(statement)
+
+            if terminated:
+
+                # 后续语句不可执行，只记录其中的函数调用
+                for unreachable_statement in statements[index + 1:]:
+                    self._record_unreachable_calls(
+                        unreachable_statement
+                    )
+
+                return True
+
+        return False
+
+    def _visit_block_with_exits(
+            self,
+            statements: list[ast.stmt],
+    ) -> list[_FlowExitState]:
+        """分析一个语句块，收集正常结束和非正常退出路径。"""
+
+        exits = []
+
+        self.flow_exit_state_stack.append(exits)
+        self.try_loop_depth_stack.append(
+            len(self.loop_break_states)
+        )
+
+        try:
+            terminated = self._visit_statements(statements)
+        finally:
+            self.flow_exit_state_stack.pop()
+            self.try_loop_depth_stack.pop()
+
+        outcomes = list(exits)
+
+        # 如果存在正常执行路径，记录当前变量状态。
+        if not terminated:
+            outcomes.insert(
+                0,
+                _FlowExitState(
+                    kind="normal",
+                    types=self.types.copy(),
+                    annotated_names=self.annotated_names.copy(),
+                ),
+            )
+
+        return outcomes
+
     def visit_For(self, node: ast.For):
+        """分析循环体，并考虑循环可能执行零次的情况。"""
+
+        # 1. 分析迭代对象
         self.visit(node.iter)
 
         item_type = _infer_iterable_item_type(
@@ -1303,18 +1787,651 @@ class _VariableTypeCollector(ast.NodeVisitor):
             self.class_field_item_types,
         )
 
+        # 2. 保存进入循环前的状态
+        original_types = self.types.copy()
+        original_annotated_names = self.annotated_names.copy()
+
+        self.types = original_types.copy()
+        self.annotated_names = original_annotated_names.copy()
+
+        # 3. 推断循环变量类型
         if isinstance(node.target, ast.Name):
-            self.types.pop(node.target.id, None)
-            self.types.pop(f"{node.target.id}[]", None)
+            target_name = node.target.id
 
-            if item_type:
-                self._record(node.target, item_type)
+            if target_name not in self.annotated_names:
+                self.types.pop(target_name, None)
+                self.types.pop(f"{target_name}[]", None)
 
-        for statement in node.body:
-            self.visit(statement)
+                dict_prefix = f"{target_name}{{}}"
 
-        for statement in node.orelse:
-            self.visit(statement)
+                for key in list(self.types):
+                    if key.startswith(dict_prefix):
+                        self.types.pop(key, None)
+
+                if item_type:
+                    self._record(node.target, item_type)
+
+        # 4. 分析循环体，记录 break 状态
+        break_states = []
+        continue_states = []
+
+        self.loop_break_states.append(break_states)
+        self.loop_continue_states.append(continue_states)
+
+        try:
+            body_terminated = self._visit_statements(node.body)
+        finally:
+            self.loop_break_states.pop()
+            self.loop_continue_states.pop()
+
+        # 5. 收集循环体中所有可能的执行结果
+        body_states = []
+
+        # 如果循环体存在正常执行结束的路径，保存该路径
+        if not body_terminated:
+            body_states.append(
+                (
+                    self.types.copy(),
+                    self.annotated_names.copy(),
+                )
+            )
+
+        # 加入 continue 发生时的状态
+        body_states.extend(continue_states)
+
+        # 6. 以循环前状态作为可能的零次执行路径
+        self.types = original_types.copy()
+        self.annotated_names = original_annotated_names.copy()
+
+        # 7. 合并所有可能正常结束的路径
+        for state_types, state_annotations in body_states:
+            self.types = {
+                key: value
+                for key, value in self.types.items()
+                if state_types.get(key) == value
+            }
+
+            self.annotated_names.intersection_update(
+                state_annotations
+            )
+
+        # 8. 正常结束循环时执行 else
+        else_terminated = self._visit_statements(
+            node.orelse
+        )
+
+        # 9. 合并正常结束和 break 退出两种情况
+        self._merge_loop_exit_states(
+            break_states,
+            include_normal_exit=not else_terminated,
+        )
+
+        # 10. 如果 else 已终止，且不存在 break 路径，
+        # 则整个循环语句终止
+        return else_terminated and not break_states
+
+    def visit_While(self, node: ast.While):
+        """分析 while 循环，并考虑循环可能执行零次的情况。"""
+
+        # 1. 分析循环条件
+        self.visit(node.test)
+
+        # 2. 保存进入循环前的状态
+        original_types = self.types.copy()
+        original_annotated_names = self.annotated_names.copy()
+
+        self.types = original_types.copy()
+        self.annotated_names = original_annotated_names.copy()
+
+        # 3. 分析循环体，记录 break 状态
+        break_states = []
+        continue_states = []
+
+        self.loop_break_states.append(break_states)
+        self.loop_continue_states.append(continue_states)
+
+        try:
+            body_terminated = self._visit_statements(node.body)
+        finally:
+            self.loop_break_states.pop()
+            self.loop_continue_states.pop()
+
+        # 5. 收集循环体中所有可能的执行结果
+        body_states = []
+
+        # 如果循环体存在正常执行结束的路径，保存该路径
+        if not body_terminated:
+            body_states.append(
+                (
+                    self.types.copy(),
+                    self.annotated_names.copy(),
+                )
+            )
+
+        # 加入 continue 发生时的状态
+        body_states.extend(continue_states)
+
+        # 6. 以循环前状态作为可能的零次执行路径
+        self.types = original_types.copy()
+        self.annotated_names = original_annotated_names.copy()
+
+        # 7. 合并所有可能正常结束的路径
+        for state_types, state_annotations in body_states:
+            self.types = {
+                key: value
+                for key, value in self.types.items()
+                if state_types.get(key) == value
+            }
+
+            self.annotated_names.intersection_update(
+                state_annotations
+            )
+
+        # 8. 正常结束循环时执行 else
+        else_terminated = self._visit_statements(
+            node.orelse
+        )
+
+        # 9. 合并正常结束和 break 退出两种情况
+        self._merge_loop_exit_states(
+            break_states,
+            include_normal_exit=not else_terminated,
+        )
+
+        # 10. 判断整个循环是否终止
+        return else_terminated and not break_states
+
+    def visit_If(self, node: ast.If):
+        """分别分析 if/else 分支，并识别已经终止的执行路径。"""
+
+        # 1. 分析条件表达式
+        self.visit(node.test)
+
+        # 2. 保存进入分支前的状态
+        original_types = self.types.copy()
+        original_annotated_names = self.annotated_names.copy()
+
+        # 3. 分析 if 分支
+        self.types = original_types.copy()
+        self.annotated_names = original_annotated_names.copy()
+
+        body_terminated = self._visit_statements(node.body)
+
+        body_types = self.types.copy()
+        body_annotated_names = self.annotated_names.copy()
+
+        # 4. 恢复初始状态，分析 else 分支
+        self.types = original_types.copy()
+        self.annotated_names = original_annotated_names.copy()
+
+        else_terminated = self._visit_statements(node.orelse)
+
+        else_types = self.types.copy()
+        else_annotated_names = self.annotated_names.copy()
+
+        # 5. 根据两条路径的执行状态合并变量类型
+        if body_terminated and else_terminated:
+            # 两条路径都已经终止，没有后续可执行路径
+            self.types = {}
+            self.annotated_names = set()
+
+        elif body_terminated:
+            # if 分支终止，只保留 else 分支
+            self.types = else_types
+            self.annotated_names = else_annotated_names
+
+        elif else_terminated:
+            # else 分支终止，只保留 if 分支
+            self.types = body_types
+            self.annotated_names = body_annotated_names
+
+        else:
+            # 两条路径均可继续，只保留类型一致的变量
+            self.types = {
+                key: value
+                for key, value in body_types.items()
+                if else_types.get(key) == value
+            }
+
+            self.annotated_names = (
+                    body_annotated_names & else_annotated_names
+            )
+
+        # 6. 只有两条路径都终止时，整个 if 才终止
+        return body_terminated and else_terminated
+
+    def _exception_matches_handler(
+        self,
+        exception_type: str | None,
+        handler_type: ast.expr | None,
+    ) -> bool:
+        """判断显式抛出的异常是否匹配 except 分支。"""
+
+        # 不指定异常类型的 except 可以捕获所有异常
+        if handler_type is None:
+            return True
+
+        if not exception_type:
+            return False
+
+        # 处理 except (ValueError, TypeError)
+        if isinstance(handler_type, ast.Tuple):
+            return any(
+                self._exception_matches_handler(
+                    exception_type,
+                    item,
+                )
+                for item in handler_type.elts
+            )
+
+        handler_name = get_call_name(handler_type)
+
+        if not handler_name:
+            return False
+
+        raised_name = exception_type.rsplit(".", 1)[-1]
+        caught_name = handler_name.rsplit(".", 1)[-1]
+
+        # 优先匹配异常类名称
+        if raised_name == caught_name:
+            return True
+
+        # 处理 Python 内置异常的继承关系
+        raised_class = getattr(
+            builtins,
+            raised_name,
+            None,
+        )
+
+        handler_class = getattr(
+            builtins,
+            caught_name,
+            None,
+        )
+
+        if (
+            isinstance(raised_class, type)
+            and isinstance(handler_class, type)
+        ):
+            return issubclass(
+                raised_class,
+                handler_class,
+            )
+
+        return False
+
+    def visit_Try(self, node: ast.Try):
+        """第一阶段：处理不含 except 和 else 的 try/finally。"""
+
+        def merge_states(
+                states: list[_FlowExitState],
+        ) -> tuple[dict[str, str], set[str]]:
+            """合并多条控制流路径中的变量类型。"""
+
+            merged_types = states[0].types.copy()
+
+            merged_annotations = (
+                states[0].annotated_names.copy()
+            )
+
+            for state in states[1:]:
+                merged_types = {
+                    key: value
+                    for key, value in merged_types.items()
+                    if state.types.get(key) == value
+                }
+
+                merged_annotations.intersection_update(
+                    state.annotated_names
+                )
+
+            return merged_types, merged_annotations
+
+        # 第一阶段：处理只有 except 的 try/except
+        if (
+            node.handlers
+            and not node.orelse
+            and not node.finalbody
+        ):
+            # 1. 保存进入 try 之前的状态
+            original_state = _FlowExitState(
+                kind="normal",
+                types=self.types.copy(),
+                annotated_names=self.annotated_names.copy(),
+            )
+
+            # 2. 分析 try 主体
+            body_outcomes = self._visit_block_with_exits(
+                node.body
+            )
+
+            outcomes = []
+
+            # 判断 try 主体是否存在显式 raise
+            has_explicit_raise = any(
+                state.kind == "raise"
+                for state in body_outcomes
+            )
+
+            if has_explicit_raise:
+
+                # 3. 根据实际异常类型匹配 except 分支
+                for state in body_outcomes:
+
+                    # 非异常退出路径直接保留
+                    if state.kind != "raise":
+                        outcomes.append(state)
+                        continue
+
+                    definitely_caught = False
+
+                    for handler in node.handlers:
+
+                        match_result = _exception_handler_match(
+                            state.exception_type,
+                            handler.type,
+                        )
+
+                        if match_result is False:
+                            continue
+
+                        # 从发生异常时的变量状态开始分析
+                        self.types = state.types.copy()
+                        self.annotated_names = (
+                            state.annotated_names.copy()
+                        )
+
+                        handler_outcomes = (
+                            self._visit_block_with_exits(
+                                handler.body
+                            )
+                        )
+
+                        outcomes.extend(handler_outcomes)
+
+                        if match_result is True:
+                            definitely_caught = True
+                            break
+
+                    # 没有确定被捕获的异常，保留原异常退出路径
+                    if not definitely_caught:
+                        outcomes.append(state)
+
+            else:
+
+                # 暂时保留原有的保守策略：
+                # try 主体没有显式 raise 时，仍考虑潜在异常
+                # 避免影响已有的隐式异常分支分析。
+
+                outcomes.extend(body_outcomes)
+
+                for handler in node.handlers:
+                    self.types = original_state.types.copy()
+                    self.annotated_names = (
+                        original_state.annotated_names.copy()
+                    )
+
+                    handler_outcomes = (
+                        self._visit_block_with_exits(
+                            handler.body
+                        )
+                    )
+
+                    outcomes.extend(handler_outcomes)
+
+            # 7. 将非正常退出传递给外层 try 或循环
+            for state in outcomes:
+
+                if state.kind == "normal":
+                    continue
+
+                self.types = state.types.copy()
+                self.annotated_names = (
+                    state.annotated_names.copy()
+                )
+
+                recorded = self._record_flow_exit(
+                    state.kind,
+                    exception_type=state.exception_type,
+                )
+
+                if recorded:
+                    continue
+
+                if (
+                    state.kind == "break"
+                    and self.loop_break_states
+                ):
+                    self.loop_break_states[-1].append(
+                        (
+                            state.types.copy(),
+                            state.annotated_names.copy(),
+                        )
+                    )
+
+                elif (
+                    state.kind == "continue"
+                    and self.loop_continue_states
+                ):
+                    self.loop_continue_states[-1].append(
+                        (
+                            state.types.copy(),
+                            state.annotated_names.copy(),
+                        )
+                    )
+
+            # 8. 合并所有正常结束的路径
+            normal_outcomes = [
+                state
+                for state in outcomes
+                if state.kind == "normal"
+            ]
+
+            if normal_outcomes:
+                merged_types, merged_annotations = (
+                    merge_states(normal_outcomes)
+                )
+
+                self.types = merged_types
+                self.annotated_names = merged_annotations
+
+                return False
+
+            # 9. 没有正常结束路径，保留退出状态
+            if outcomes:
+                merged_types, merged_annotations = (
+                    merge_states(outcomes)
+                )
+
+                self.types = merged_types
+                self.annotated_names = merged_annotations
+
+            else:
+                self.types = original_state.types.copy()
+                self.annotated_names = (
+                    original_state.annotated_names.copy()
+                )
+
+            return True
+
+        # 暂时保留其他 try 结构的原有处理方式
+        if node.handlers or node.orelse:
+            self.generic_visit(node)
+            return False
+
+
+
+        # 1. 分析 try 主体
+        body_exits = []
+
+        self.flow_exit_state_stack.append(body_exits)
+        self.try_loop_depth_stack.append(
+            len(self.loop_break_states)
+        )
+
+        try:
+            body_terminated = self._visit_statements(
+                node.body
+            )
+        finally:
+            self.flow_exit_state_stack.pop()
+            self.try_loop_depth_stack.pop()
+
+        # 2. 收集 try 主体的所有退出路径
+        incoming_states = list(body_exits)
+
+        if not body_terminated:
+            incoming_states.insert(
+                0,
+                _FlowExitState(
+                    kind="normal",
+                    types=self.types.copy(),
+                    annotated_names=self.annotated_names.copy(),
+                ),
+            )
+
+        if not incoming_states:
+            self.types = {}
+            self.annotated_names = set()
+            return True
+
+        # 3. 对每一条退出路径分别执行 finally
+        final_outcomes = []
+
+        for incoming_state in incoming_states:
+
+            # 恢复当前退出路径的变量状态
+            self.types = incoming_state.types.copy()
+            self.annotated_names = (
+                incoming_state.annotated_names.copy()
+            )
+
+            final_exits = []
+
+            self.flow_exit_state_stack.append(final_exits)
+            self.try_loop_depth_stack.append(
+                len(self.loop_break_states)
+            )
+
+            try:
+                final_terminated = self._visit_statements(
+                    node.finalbody
+                )
+            finally:
+                self.flow_exit_state_stack.pop()
+                self.try_loop_depth_stack.pop()
+
+            # finally 正常结束，保留原来的退出类型
+            if not final_terminated:
+                final_outcomes.append(
+                    _FlowExitState(
+                        kind=incoming_state.kind,
+                        types=self.types.copy(),
+                        annotated_names=self.annotated_names.copy(),
+                        exception_type=incoming_state.exception_type,
+                    )
+                )
+
+            # finally 中出现新的退出行为，
+            # 新的退出行为覆盖原来的退出行为
+            final_outcomes.extend(final_exits)
+
+        if not final_outcomes:
+            self.types = {}
+            self.annotated_names = set()
+            return True
+
+        # 4. 将非正常退出状态传递给外层 try 或循环
+        for state in final_outcomes:
+
+            if state.kind == "normal":
+                continue
+
+            self.types = state.types.copy()
+            self.annotated_names = (
+                state.annotated_names.copy()
+            )
+
+            recorded = self._record_flow_exit(
+                state.kind,
+                exception_type=state.exception_type,
+            )
+
+            if recorded:
+                continue
+
+            if state.kind == "break" and self.loop_break_states:
+                self.loop_break_states[-1].append(
+                    (
+                        state.types.copy(),
+                        state.annotated_names.copy(),
+                    )
+                )
+
+            elif (
+                    state.kind == "continue"
+                    and self.loop_continue_states
+            ):
+                self.loop_continue_states[-1].append(
+                    (
+                        state.types.copy(),
+                        state.annotated_names.copy(),
+                    )
+                )
+
+        # 5. 只合并能够正常继续执行的路径
+        normal_outcomes = [
+            state
+            for state in final_outcomes
+            if state.kind == "normal"
+        ]
+
+        if not normal_outcomes:
+            # 没有正常执行路径，但仍然需要保留退出时的类型信息。
+            # 后续不可达代码中的调用点需要使用这些类型快照。
+
+            merged_types = final_outcomes[0].types.copy()
+
+            merged_annotations = (
+                final_outcomes[0].annotated_names.copy()
+            )
+
+            for state in final_outcomes[1:]:
+                merged_types = {
+                    key: value
+                    for key, value in merged_types.items()
+                    if state.types.get(key) == value
+                }
+
+                merged_annotations.intersection_update(
+                    state.annotated_names
+                )
+
+            self.types = merged_types
+            self.annotated_names = merged_annotations
+
+            return True
+
+        merged_types = normal_outcomes[0].types.copy()
+        merged_annotations = (
+            normal_outcomes[0].annotated_names.copy()
+        )
+
+        for state in normal_outcomes[1:]:
+            merged_types = {
+                key: value
+                for key, value in merged_types.items()
+                if state.types.get(key) == value
+            }
+
+            merged_annotations.intersection_update(
+                state.annotated_names
+            )
+
+        self.types = merged_types
+        self.annotated_names = merged_annotations
+
+        return False
 
     def _visit_comprehension(
         self,
@@ -1389,7 +2506,8 @@ class _VariableTypeCollector(ast.NodeVisitor):
         )
 
     def visit_AsyncFor(self, node: ast.AsyncFor):
-        self.visit_For(node)
+        """异步循环使用相同的类型分析逻辑。"""
+        return self.visit_For(node)
 
     # 不进入嵌套作用域
     def visit_FunctionDef(self, node):
@@ -1411,6 +2529,11 @@ def _collect_variable_types(
     class_field_types: dict[str, dict[str, str]] | None = None,
     class_field_item_types: dict[tuple[str, str], str] | None = None,
     call_receiver_types: dict[int, str | None] | None = None,
+    call_variable_types: dict[
+        int, dict[str, str]
+    ] | None = None,
+    import_info: dict | None = None,
+
 ) -> dict[str, str]:
     """收集指定作用域中的变量类型。"""
 
@@ -1420,6 +2543,8 @@ def _collect_variable_types(
         function_return_item_types,
         class_field_types,
         class_field_item_types,
+        import_info=import_info,
+
     )
 
     if arguments is not None:
@@ -1469,13 +2594,18 @@ def _collect_variable_types(
                     f"{argument.arg}{{}}"
                 ] = dict_value_type
 
-    for node in nodes:
-        collector.visit(node)
+    collector._visit_statements(nodes)
 
     # 将调用接收对象的类型信息传递给外部
     if call_receiver_types is not None:
         call_receiver_types.update(
             collector.call_receiver_types
+        )
+
+    # 将每个调用点的变量类型快照传递给外部
+    if call_variable_types is not None:
+        call_variable_types.update(
+            collector.call_variable_types
         )
 
     return collector.types
@@ -2019,6 +3149,9 @@ def _empty_import_info() -> dict:
         "module_aliases": {},
         "symbol_aliases": {},
         "imported_module_paths": set(),
+
+        # 保存条件分支中同一个别名对应的多个可能模块
+        "possible_module_aliases": {},
     }
 
 
@@ -2195,6 +3328,7 @@ def collect_scoped_import_info(
     return scoped_imports
 
 
+
 def get_call_import_info(
     file_import_info: dict | None,
     call: dict,
@@ -2204,17 +3338,10 @@ def get_call_import_info(
     if file_import_info is None:
         return _empty_import_info()
 
-    merged = {
-        "module_aliases": dict(
-            file_import_info["module_aliases"]
-        ),
-        "symbol_aliases": dict(
-            file_import_info["symbol_aliases"]
-        ),
-        "imported_module_paths": set(
-            file_import_info["imported_module_paths"]
-        ),
-    }
+    # 复制模块级导入信息
+    merged = _copy_import_info(
+        file_import_info
+    )
 
     scoped_imports = file_import_info.get(
         "scoped_imports",
@@ -2227,11 +3354,18 @@ def get_call_import_info(
         [],
     ):
 
-        local_info = scoped_imports.get(scope_name)
+        raw_local_info = scoped_imports.get(
+            scope_name
+        )
 
-        if local_info is None:
+        if raw_local_info is None:
             continue
 
+        local_info = _copy_import_info(
+            raw_local_info
+        )
+
+        # 1. 合并局部模块别名
         for name, target in local_info[
             "module_aliases"
         ].items():
@@ -2243,6 +3377,18 @@ def get_call_import_info(
 
             merged["module_aliases"][name] = target
 
+            merged["possible_module_aliases"][name] = (
+                set(
+                    local_info[
+                        "possible_module_aliases"
+                    ].get(
+                        name,
+                        {target},
+                    )
+                )
+            )
+
+        # 2. 合并局部符号别名
         for name, target in local_info[
             "symbol_aliases"
         ].items():
@@ -2252,8 +3398,33 @@ def get_call_import_info(
                 None,
             )
 
+            merged["possible_module_aliases"].pop(
+                name,
+                None,
+            )
+
             merged["symbol_aliases"][name] = target
 
+        # 3. 合并条件分支中的多个可能模块
+        for name, targets in local_info.get(
+            "possible_module_aliases",
+            {},
+        ).items():
+
+            # 已经作为确定模块或符号处理的别名不重复处理
+            if (
+                name in local_info["module_aliases"]
+                or name in local_info["symbol_aliases"]
+            ):
+                continue
+
+            # 保留外层已有的可能目标，并加入当前作用域的目标
+            merged["possible_module_aliases"].setdefault(
+                name,
+                set(),
+            ).update(targets)
+
+        # 4. 合并已导入的模块路径
         merged["imported_module_paths"].update(
             local_info["imported_module_paths"]
         )
@@ -2261,17 +3432,340 @@ def get_call_import_info(
     return merged
 
 
+def _copy_import_info(import_info: dict | None) -> dict:
+    """复制导入信息，避免不同调用点共享可变状态。"""
+
+    if import_info is None:
+        return _empty_import_info()
+
+    module_aliases = dict(
+        import_info.get("module_aliases", {})
+    )
+
+    possible_module_aliases = {
+        name: set(targets)
+        for name, targets in import_info.get(
+            "possible_module_aliases",
+            {},
+        ).items()
+    }
+
+    # 兼容原有的单一模块别名
+    for name, target in module_aliases.items():
+        possible_module_aliases.setdefault(
+            name,
+            set(),
+        ).add(target)
+
+    return {
+        "module_aliases": module_aliases,
+
+        "symbol_aliases": dict(
+            import_info.get("symbol_aliases", {})
+        ),
+
+        "imported_module_paths": set(
+            import_info.get(
+                "imported_module_paths",
+                set(),
+            )
+        ),
+
+        "possible_module_aliases": (
+            possible_module_aliases
+        ),
+    }
+
+def _apply_import_statement(
+    import_info: dict,
+    node: ast.Import | ast.ImportFrom,
+    relative_path: str,
+    root: Path,
+):
+    """根据当前 import 语句更新导入状态。"""
+
+    possible_aliases = import_info.setdefault(
+        "possible_module_aliases",
+        {},
+    )
+
+    if isinstance(node, ast.Import):
+
+        for alias in node.names:
+
+            if alias.asname:
+                local_name = alias.asname
+                target_module = alias.name
+
+            else:
+                import_info["imported_module_paths"].add(
+                    alias.name
+                )
+
+                local_name = alias.name.split(".")[0]
+                target_module = local_name
+
+            import_info["symbol_aliases"].pop(
+                local_name,
+                None,
+            )
+
+            import_info["module_aliases"][
+                local_name
+            ] = target_module
+
+            # 普通导入时，当前别名只有一个确定目标
+            possible_aliases[local_name] = {
+                target_module
+            }
+
+    elif isinstance(node, ast.ImportFrom):
+
+        base_module = resolve_import_base(
+            node,
+            relative_path,
+        )
+
+        for alias in node.names:
+
+            if alias.name == "*":
+                continue
+
+            local_name = alias.asname or alias.name
+
+            target_module = (
+                f"{base_module}.{alias.name}"
+                if base_module
+                else alias.name
+            )
+
+            if module_file(root, target_module):
+
+                import_info["symbol_aliases"].pop(
+                    local_name,
+                    None,
+                )
+
+                import_info["module_aliases"][
+                    local_name
+                ] = target_module
+
+                possible_aliases[local_name] = {
+                    target_module
+                }
+
+            else:
+
+                import_info["module_aliases"].pop(
+                    local_name,
+                    None,
+                )
+
+                possible_aliases.pop(
+                    local_name,
+                    None,
+                )
+
+                import_info["symbol_aliases"][
+                    local_name
+                ] = (
+                    base_module,
+                    alias.name,
+                )
+
+
+def _collect_local_import_names(
+    nodes: list[ast.stmt],
+) -> set[str]:
+    """收集当前函数作用域内所有局部导入名称。"""
+
+    names = set()
+
+    class LocalImportCollector(ast.NodeVisitor):
+
+        def visit_FunctionDef(self, node):
+            # 不进入嵌套函数
+            pass
+
+        def visit_AsyncFunctionDef(self, node):
+            # 不进入嵌套异步函数
+            pass
+
+        def visit_ClassDef(self, node):
+            # 不进入嵌套类
+            pass
+
+        def visit_Import(self, node):
+            for alias in node.names:
+                local_name = (
+                    alias.asname
+                    or alias.name.split(".")[0]
+                )
+                names.add(local_name)
+
+        def visit_ImportFrom(self, node):
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+
+                local_name = (
+                    alias.asname or alias.name
+                )
+                names.add(local_name)
+
+    collector = LocalImportCollector()
+
+    for statement in nodes:
+        collector.visit(statement)
+
+    return names
+
+
+def _merge_import_info_states(
+    states: list[dict],
+) -> dict:
+    """合并不同执行路径中的导入信息。"""
+
+    if not states:
+        return _empty_import_info()
+
+    merged = _copy_import_info(states[0])
+
+    # 1. 确定性模块别名仍然采用交集
+    for state in states[1:]:
+
+        merged["module_aliases"] = {
+            key: value
+            for key, value in merged["module_aliases"].items()
+            if state["module_aliases"].get(key) == value
+        }
+
+        merged["symbol_aliases"] = {
+            key: value
+            for key, value in merged["symbol_aliases"].items()
+            if state["symbol_aliases"].get(key) == value
+        }
+
+        merged["imported_module_paths"].intersection_update(
+            state["imported_module_paths"]
+        )
+
+    # 2. 条件分支中的模块别名采用并集
+    possible_aliases = {}
+
+    for state in states:
+
+        state_aliases = state.get(
+            "possible_module_aliases",
+            {},
+        )
+
+        for name, targets in state_aliases.items():
+
+            possible_aliases.setdefault(
+                name,
+                set(),
+            ).update(targets)
+
+        # 兼容没有 possible_module_aliases 的旧状态
+        for name, target in state.get(
+            "module_aliases",
+            {},
+        ).items():
+
+            possible_aliases.setdefault(
+                name,
+                set(),
+            ).add(target)
+
+    merged["possible_module_aliases"] = (
+        possible_aliases
+    )
+
+    return merged
 
 class CallCollector(ast.NodeVisitor):
-    """提取函数体中的函数调用。"""
+    """提取函数调用，并记录调用发生时的导入状态。"""
 
-    def __init__(self):
+    def __init__(
+        self,
+        import_info: dict | None = None,
+        relative_path: str = "",
+        root: Path | None = None,
+    ):
         self.calls = []
 
+        self.import_info = _copy_import_info(
+            import_info
+        )
+
+        self.relative_path = relative_path
+        self.root = root
+
+    def visit_Import(self, node: ast.Import):
+
+        if self.root is not None:
+            _apply_import_statement(
+                self.import_info,
+                node,
+                self.relative_path,
+                self.root,
+            )
+
+    def visit_ImportFrom(self, node: ast.ImportFrom):
+
+        if self.root is not None:
+            _apply_import_statement(
+                self.import_info,
+                node,
+                self.relative_path,
+                self.root,
+            )
+
+    def visit_If(self, node: ast.If):
+        """分别分析 if 和 else，避免不同分支的导入互相覆盖。"""
+
+        self.visit(node.test)
+
+        original = _copy_import_info(
+            self.import_info
+        )
+
+        self.import_info = _copy_import_info(
+            original
+        )
+
+        for statement in node.body:
+            self.visit(statement)
+
+        body_state = _copy_import_info(
+            self.import_info
+        )
+
+        self.import_info = _copy_import_info(
+            original
+        )
+
+        for statement in node.orelse:
+            self.visit(statement)
+
+        else_state = _copy_import_info(
+            self.import_info
+        )
+
+        if not node.orelse:
+            else_state = original
+
+        self.import_info = _merge_import_info_states(
+            [body_state, else_state]
+        )
+
     def visit_Call(self, node: ast.Call):
+
         call_name = get_call_name(node.func)
 
         if call_name:
+
             receiver = (
                 node.func.value
                 if isinstance(node.func, ast.Attribute)
@@ -2281,29 +3775,35 @@ class CallCollector(ast.NodeVisitor):
             self.calls.append({
                 "call_name": call_name,
 
-                # 记录调用是否属于对象属性方法调用
                 "is_attribute_call": isinstance(
                     node.func,
                     ast.Attribute,
                 ),
 
                 "target_name": call_name.split(".")[-1],
-                # 保留根名称，兼容原有的 import 和类属性解析。
+
                 "receiver_name": (
                     get_root_name(receiver)
                     if receiver is not None
                     else None
                 ),
-                # 完整接收者路径用于识别 self.items.append() 等调用。
+
                 "receiver_path": (
                     get_call_name(receiver)
                     if receiver is not None
                     else None
                 ),
-                # 临时保存 AST 节点，后续结合当前作用域推断接收者类型。
+
                 "_receiver_node": receiver,
-                "lineno": node.lineno,
+
                 "_call_node": node,
+
+                # 保存当前调用点的导入状态
+                "_import_info": _copy_import_info(
+                    self.import_info
+                ),
+
+                "lineno": node.lineno,
             })
 
         self.generic_visit(node)
@@ -2329,7 +3829,14 @@ class DefinitionCollector(ast.NodeVisitor):
         function_return_item_types: dict[str, str] | None = None,
         class_field_types: dict[str, dict[str, str]] | None = None,
         class_field_item_types: dict[tuple[str, str], str] | None = None,
+        file_import_info: dict | None = None,
+        root: Path | None = None,
     ):
+
+        self.file_import_info = (
+                file_import_info or _empty_import_info()
+        )
+        self.root = root
         self.relative_path = relative_path
         self.module_variable_types = dict(
             module_variable_types or {}
@@ -2386,6 +3893,21 @@ class DefinitionCollector(ast.NodeVisitor):
                 statement,
                 (ast.FunctionDef, ast.AsyncFunctionDef),
             ):
+
+                method_qualified_name = ".".join(
+                    self.scope + [node.name, statement.name]
+                )
+
+                method_import_info = get_call_import_info(
+                    self.file_import_info,
+                    {
+                        "caller_function_scopes": (
+                                self.function_scope_stack
+                                + [method_qualified_name]
+                        )
+                    },
+                )
+
                 method_types = _collect_variable_types(
                     statement.body,
                     statement.args,
@@ -2394,6 +3916,7 @@ class DefinitionCollector(ast.NodeVisitor):
                     self.function_return_item_types,
                     self.class_field_types,
                     self.class_field_item_types,
+                    import_info=method_import_info,
                 )
 
                 for name, type_name in method_types.items():
@@ -2460,6 +3983,18 @@ class DefinitionCollector(ast.NodeVisitor):
         # 保存当前函数中每个调用对应的接收对象类型
         call_receiver_types = {}
 
+        # 保存每个调用点发生时的完整变量类型
+        call_variable_types = {}
+
+        function_import_info = get_call_import_info(
+            self.file_import_info,
+            {
+                "caller_function_scopes": (
+                        self.function_scope_stack + [qualified_name]
+                )
+            },
+        )
+
         merged_types = _collect_variable_types(
             node.body,
             node.args,
@@ -2468,7 +4003,9 @@ class DefinitionCollector(ast.NodeVisitor):
             self.function_return_item_types,
             self.class_field_types,
             self.class_field_item_types,
+            import_info=function_import_info,
             call_receiver_types=call_receiver_types,
+            call_variable_types=call_variable_types,
         )
 
 
@@ -2486,7 +4023,44 @@ class DefinitionCollector(ast.NodeVisitor):
             merged_types
         )
 
-        collector = CallCollector()
+        # 获取当前函数外层作用域的导入信息
+        parent_import_info = get_call_import_info(
+            self.file_import_info,
+            {
+                "caller_function_scopes": (
+                    self.function_scope_stack[:-1]
+                )
+            },
+        )
+
+        # 收集当前函数作用域中的局部导入名称
+        local_import_names = _collect_local_import_names(
+            node.body
+        )
+
+        # 当前函数存在局部导入的名称不能继承外层同名别名
+        for name in local_import_names:
+            parent_import_info["module_aliases"].pop(
+                name,
+                None,
+            )
+
+            parent_import_info["symbol_aliases"].pop(
+                name,
+                None,
+            )
+
+            parent_import_info["possible_module_aliases"].pop(
+                name,
+                None,
+            )
+
+        # 使用清理后的外层导入信息分析当前函数
+        collector = CallCollector(
+            import_info=parent_import_info,
+            relative_path=self.relative_path,
+            root=self.root,
+        )
 
         for statement in node.body:
             collector.visit(statement)
@@ -2503,6 +4077,21 @@ class DefinitionCollector(ast.NodeVisitor):
                 None,
             )
 
+            call_import_info = call_data.pop(
+                "_import_info",
+                None,
+            )
+
+            # 获取当前调用点发生时的变量类型
+            call_site_variable_types = (
+                call_variable_types.get(
+                    id(call_node),
+                    merged_types,
+                )
+                if call_node is not None
+                else merged_types
+            )
+
             # 优先使用 AST 遍历过程中记录的类型
             receiver_type = (
                 call_receiver_types.get(id(call_node))
@@ -2514,18 +4103,18 @@ class DefinitionCollector(ast.NodeVisitor):
             if receiver_type is None:
                 receiver_type = _infer_expression_type(
                     receiver_node,
-                    merged_types,
+                    call_site_variable_types,
                     self.function_return_types,
                     self.class_field_types,
                 )
 
             if receiver_type is None:
-                receiver_type = merged_types.get(
+                receiver_type = call_site_variable_types.get(
                     call_data.get("receiver_path")
                 )
 
             if receiver_type is None:
-                receiver_type = merged_types.get(
+                receiver_type = call_site_variable_types.get(
                     call_data.get("receiver_name")
                 )
 
@@ -2533,6 +4122,8 @@ class DefinitionCollector(ast.NodeVisitor):
 
             self.call_sites.append({
                 **call_data,
+
+                "_caller_import_info": call_import_info,
                 "caller_file": self.relative_path,
                 "caller_name": node.name,
                 "caller_class": current_class,
@@ -2541,7 +4132,7 @@ class DefinitionCollector(ast.NodeVisitor):
                     self.function_scope_stack
                 ),
                 "caller_variable_types": dict(
-                    merged_types
+                    call_site_variable_types
                 ),
             })
 
@@ -2563,32 +4154,74 @@ class DefinitionCollector(ast.NodeVisitor):
         self._visit_function(node)
 
 
-def resolve_module_path(
+def resolve_module_paths(
     prefix: str,
     import_info: dict,
     root: Path,
-) -> str | None:
-    """根据 import 信息解析调用前缀对应的模块。"""
+) -> list[str]:
+    """解析调用前缀对应的所有可能模块。"""
 
-    module_aliases = import_info["module_aliases"]
+    module_aliases = import_info.get(
+        "module_aliases",
+        {},
+    )
 
-    imported_paths = import_info[
-        "imported_module_paths"
-    ]
+    possible_aliases = import_info.get(
+        "possible_module_aliases",
+        {},
+    )
 
+    imported_paths = import_info.get(
+        "imported_module_paths",
+        set(),
+    )
+
+    results = []
+
+    def add_module(module_path):
+
+        if module_path and module_path not in results:
+            results.append(module_path)
+
+    # 1. 确定的模块别名
     if prefix in module_aliases:
-        return module_aliases[prefix]
+        add_module(module_aliases[prefix])
 
+    # 2. 条件分支中的多个可能模块
+    for module_path in sorted(
+        possible_aliases.get(prefix, set())
+    ):
+        add_module(module_path)
+
+    # 3. 已导入的模块路径
     if prefix in imported_paths:
-        return prefix
+        add_module(prefix)
 
-    # 处理完整模块路径调用
+    # 4. 完整模块路径调用
     for imported_path in imported_paths:
 
         if prefix.startswith(imported_path + "."):
 
             if module_file(root, prefix):
-                return prefix
+                add_module(prefix)
+
+    return results
+
+def resolve_module_path(
+    prefix: str,
+    import_info: dict,
+    root: Path,
+) -> str | None:
+    """解析唯一确定的模块路径。"""
+
+    paths = resolve_module_paths(
+        prefix,
+        import_info,
+        root,
+    )
+
+    if len(paths) == 1:
+        return paths[0]
 
     return None
 
@@ -3059,33 +4692,56 @@ def resolve_call_targets(
             if module_file(root, base_module) is None:
                 return [], "external_import_method"
 
-        # 4. 模块别名调用，例如 helper.run()
-        target_module = resolve_module_path(
+        # 4. 模块别名调用，支持多个可能的导入目标
+
+        target_modules = resolve_module_paths(
             prefix,
             import_info,
             root,
         )
 
-        if target_module:
+        if target_modules:
 
-            target_file = module_file(
-                root,
-                target_module,
-            )
+            candidates = []
 
-            if target_file is None:
-                return [], "external_module"
+            has_project_module = False
+            has_external_module = False
 
-            candidates = [
-                item
-                for item in definitions_by_name[target_name]
-                if item["file"] == target_file
-            ]
+            for target_module in target_modules:
+
+                target_file = module_file(
+                    root,
+                    target_module,
+                )
+
+                if target_file is None:
+                    has_external_module = True
+                    continue
+
+                has_project_module = True
+
+                candidates.extend(
+                    item
+                    for item in definitions_by_name.get(
+                        target_name,
+                        [],
+                    )
+                    if item["file"] == target_file
+                )
 
             if candidates:
+
+                # 多个可能模块表示条件导入
+                if len(target_modules) > 1:
+                    return candidates, "conditional_imported_module"
+
                 return candidates, "imported_module"
 
-            return [], "project_module_no_matching_definition"
+            if has_project_module:
+                return [], "project_module_no_matching_definition"
+
+            if has_external_module:
+                return [], "external_module"
 
         # 5. 类属性调用，例如 Model.column.asc()
         # 支持跨文件导入的项目类。
@@ -3420,6 +5076,7 @@ def analyze_repository_dependencies(
             function_return_item_types=function_return_item_types,
             class_field_types=global_class_field_types,
             class_field_item_types=global_class_field_item_types,
+            import_info=file_import_info,
         )
 
         # 提取函数、类和函数调用。
@@ -3430,6 +5087,8 @@ def analyze_repository_dependencies(
             function_return_item_types,
             global_class_field_types,
             global_class_field_item_types,
+            file_import_info=file_import_info,
+            root=root,
         )
 
         collector.visit(tree)
@@ -3438,7 +5097,11 @@ def analyze_repository_dependencies(
         call_sites.extend(collector.call_sites)
 
         # 提取模块级调用。
-        module_collector = CallCollector()
+        module_collector = CallCollector(
+            import_info=_empty_import_info(),
+            relative_path=relative_path,
+            root=root,
+        )
 
         for statement in tree.body:
             module_collector.visit(statement)
@@ -3447,6 +5110,11 @@ def analyze_repository_dependencies(
             call_data = dict(call)
             receiver_node = call_data.pop(
                 "_receiver_node",
+                None,
+            )
+
+            call_import_info = call_data.pop(
+                "_import_info",
                 None,
             )
 
@@ -3471,6 +5139,10 @@ def analyze_repository_dependencies(
 
             call_sites.append({
                 **call_data,
+
+                # 保存当前模块级调用发生时的导入状态
+                "_caller_import_info": call_import_info,
+
                 "caller_file": relative_path,
                 "caller_name": "<module>",
                 "caller_class": None,
@@ -3492,14 +5164,23 @@ def analyze_repository_dependencies(
 
     # 第三步：解析函数调用目标
     for call in call_sites:
+
         file_import_info = imports_by_file.get(
             call["caller_file"]
         )
 
-        import_info = get_call_import_info(
-            file_import_info,
-            call,
+        # 优先使用调用点发生时保存的导入信息
+        import_info = call.pop(
+            "_caller_import_info",
+            None,
         )
+
+        # 兼容没有保存导入快照的调用点
+        if import_info is None:
+            import_info = get_call_import_info(
+                file_import_info,
+                call,
+            )
 
         candidates, resolution_method = (
             resolve_call_targets(

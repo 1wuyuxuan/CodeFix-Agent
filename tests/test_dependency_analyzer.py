@@ -1,4 +1,5 @@
 import ast
+import builtins
 
 from app.services.dependency_analyzer import (
     analyze_repository_dependencies,
@@ -84,6 +85,98 @@ def main():
     result = analyze_repository_dependencies(tmp_path)
     call = next(item for item in result["call_sites"] if item["call_name"] == "helper.run")
     assert call["candidate_targets"][0]["file"] == "pkg/two.py"
+
+
+def test_local_import_rebinding_is_resolved_per_call_site(tmp_path):
+    write_file(tmp_path, "pkg/__init__.py", "")
+    write_file(
+        tmp_path,
+        "pkg/one.py",
+        "def run():\n    return 1\n",
+    )
+    write_file(
+        tmp_path,
+        "pkg/two.py",
+        "def run():\n    return 2\n",
+    )
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+def main():
+    import pkg.one as helper
+    helper.run()
+
+    import pkg.two as helper
+    helper.run()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    calls = [
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "helper.run"
+    ]
+
+    assert len(calls) == 2
+
+    assert calls[0]["candidate_targets"][0]["file"] == (
+        "pkg/one.py"
+    )
+
+    assert calls[1]["candidate_targets"][0]["file"] == (
+        "pkg/two.py"
+    )
+
+
+def test_module_level_import_rebinding_is_resolved_per_call_site(
+    tmp_path,
+):
+    write_file(tmp_path, "pkg/__init__.py", "")
+
+    write_file(
+        tmp_path,
+        "pkg/one.py",
+        "def run():\n    return 1\n",
+    )
+
+    write_file(
+        tmp_path,
+        "pkg/two.py",
+        "def run():\n    return 2\n",
+    )
+
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+import pkg.one as helper
+helper.run()
+
+import pkg.two as helper
+helper.run()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    calls = [
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "helper.run"
+    ]
+
+    assert len(calls) == 2
+
+    assert calls[0]["candidate_targets"][0]["file"] == (
+        "pkg/one.py"
+    )
+
+    assert calls[1]["candidate_targets"][0]["file"] == (
+        "pkg/two.py"
+    )
 
 
 def test_same_name_nested_functions_resolve_by_scope(tmp_path):
@@ -958,3 +1051,1163 @@ def analyze():
         call["resolution_method"]
         == "external_instance_method"
     )
+
+
+def test_if_branches_with_different_types_clear_inferred_type(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(flag):
+    if flag:
+        value = "hello"
+    else:
+        value = Path("test.txt")
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert "value" not in call["caller_variable_types"]
+    assert call["resolution_method"] == "unresolved_attribute_call"
+
+
+def test_if_branches_with_same_type_preserve_inferred_type(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(flag):
+    if flag:
+        value = Path("one.txt")
+    else:
+        value = Path("two.txt")
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["caller_variable_types"]["value"] == "Path"
+    assert call["resolution_method"] == "external_instance_method"
+
+
+def test_if_without_else_clears_type_after_unknown_reassignment(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(flag):
+    value = Path("test.txt")
+
+    if flag:
+        value = unknown_factory()
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert "value" not in call["caller_variable_types"]
+    assert call["resolution_method"] == "unresolved_attribute_call"
+
+
+def test_for_loop_unknown_reassignment_clears_previous_type(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(paths: list[str]):
+    value = Path("test.txt")
+
+    for path in paths:
+        value = unknown_factory()
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert "value" not in call["caller_variable_types"]
+    assert call["resolution_method"] == "unresolved_attribute_call"
+
+
+def test_for_loop_same_type_reassignment_preserves_type(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(paths: list[str]):
+    value = Path("test.txt")
+
+    for path in paths:
+        value = Path(path)
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["caller_variable_types"]["value"] == "Path"
+    assert call["resolution_method"] == "external_instance_method"
+
+
+def test_for_loop_new_variable_does_not_leak_after_loop(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(paths: list[str]):
+    for path in paths:
+        value = Path(path)
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert "value" not in call["caller_variable_types"]
+    assert call["resolution_method"] == "unresolved_attribute_call"
+
+def test_named_expression_unknown_assignment_clears_previous_type(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze():
+    value = Path("test.txt")
+    (value := unknown_factory())
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert "value" not in call["caller_variable_types"]
+
+    assert (
+        call["resolution_method"]
+        == "unresolved_attribute_call"
+    )
+
+def test_named_expression_updates_to_new_known_type(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze():
+    value = Path("test.txt")
+    (value := "hello")
+    value.strip()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "value.strip"
+    )
+
+    assert call["receiver_type"] == "str"
+    assert call["resolution_method"] == "builtin_method"
+
+
+def test_while_loop_different_types_clear_inferred_type(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(flag):
+    value = Path("test.txt")
+
+    while flag:
+        value = "hello"
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert "value" not in call["caller_variable_types"]
+    assert call["resolution_method"] == "unresolved_attribute_call"
+
+
+def test_while_loop_same_type_preserves_inferred_type(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(flag):
+    value = Path("test.txt")
+
+    while flag:
+        value = Path("other.txt")
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["caller_variable_types"]["value"] == "Path"
+    assert call["resolution_method"] == "external_instance_method"
+
+
+def test_while_loop_new_variable_does_not_leak_after_loop(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(flag):
+    while flag:
+        value = Path("test.txt")
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert "value" not in call["caller_variable_types"]
+    assert call["resolution_method"] == "unresolved_attribute_call"
+
+
+def test_while_loop_unknown_reassignment_clears_previous_type(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(flag):
+    value = Path("test.txt")
+
+    while flag:
+        value = unknown_factory()
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert "value" not in call["caller_variable_types"]
+    assert call["resolution_method"] == "unresolved_attribute_call"
+
+
+def test_call_receiver_type_uses_pre_argument_state(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze():
+    value = unknown_factory()
+    value.resolve((value := Path("test.txt")))
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "value.resolve"
+    )
+
+    assert call["receiver_type"] is None
+
+    assert (
+        call["resolution_method"]
+        == "unresolved_attribute_call"
+    )
+
+def test_for_else_with_break_clears_uncertain_type(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(items):
+    value = Path("test.txt")
+
+    for item in items:
+        break
+    else:
+        value = "text"
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert "value" not in call["caller_variable_types"]
+    assert call["resolution_method"] == "unresolved_attribute_call"
+
+def test_while_else_with_break_clears_uncertain_type(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(flag):
+    value = Path("test.txt")
+
+    while flag:
+        break
+    else:
+        value = "text"
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert "value" not in call["caller_variable_types"]
+    assert call["resolution_method"] == "unresolved_attribute_call"
+
+
+def test_while_continue_clears_uncertain_type(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(flag):
+    value = Path("test.txt")
+
+    while flag:
+        value = "text"
+        continue
+        value = Path("other.txt")
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert "value" not in call["caller_variable_types"]
+    assert call["resolution_method"] == "unresolved_attribute_call"
+
+
+def test_for_loop_continue_clears_uncertain_type(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(items):
+    value = Path("test.txt")
+
+    for item in items:
+        value = "text"
+        continue
+        value = Path("other.txt")
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert "value" not in call["caller_variable_types"]
+    assert call["resolution_method"] == "unresolved_attribute_call"
+
+
+def test_while_continue_inside_if_clears_uncertain_type(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(flag, condition):
+    value = Path("test.txt")
+
+    while flag:
+        if condition:
+            value = "text"
+            continue
+
+        value = Path("other.txt")
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert "value" not in call["caller_variable_types"]
+    assert call["resolution_method"] == "unresolved_attribute_call"
+
+def test_return_branch_terminates_if_path(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(flag):
+    value = Path("test.txt")
+
+    if flag:
+        return
+    else:
+        value = "text"
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["receiver_type"] == "str"
+    assert call["resolution_method"] == "unresolved_attribute_call"
+
+def test_raise_branch_terminates_if_path(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(flag):
+    value = Path("test.txt")
+
+    if flag:
+        raise RuntimeError("stop")
+    else:
+        value = "text"
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["receiver_type"] == "str"
+    assert call["resolution_method"] == "unresolved_attribute_call"
+
+def test_unreachable_assignment_after_return_does_not_override_type(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze():
+    value = Path("test.txt")
+
+    return
+
+    value = "text"
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["caller_variable_types"]["value"] == "Path"
+    assert call["receiver_type"] == "Path"
+
+def test_unreachable_assignment_after_raise_does_not_override_type(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze():
+    value = Path("test.txt")
+
+    raise RuntimeError("stop")
+
+    value = "text"
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["caller_variable_types"]["value"] == "Path"
+    assert call["receiver_type"] == "Path"
+
+def test_return_inside_while_preserves_zero_iteration_type(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(flag):
+    value = Path("test.txt")
+
+    while flag:
+        return
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["receiver_type"] == "Path"
+
+def test_raise_inside_while_preserves_zero_iteration_type(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(flag):
+    value = Path("test.txt")
+
+    while flag:
+        raise RuntimeError("stop")
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["receiver_type"] == "Path"
+
+
+def test_for_else_return_terminates_normal_path(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(items):
+    value = Path("test.txt")
+
+    for item in items:
+        pass
+    else:
+        return
+
+    value = "hello"
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["caller_variable_types"]["value"] == "Path"
+    assert call["receiver_type"] == "Path"
+
+
+def test_while_else_raise_terminates_normal_path(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(flag):
+    value = Path("test.txt")
+
+    while flag:
+        pass
+    else:
+        raise RuntimeError("stop")
+
+    value = "hello"
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["caller_variable_types"]["value"] == "Path"
+    assert call["receiver_type"] == "Path"
+
+
+def test_for_else_return_preserves_break_path(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(items):
+    value = Path("test.txt")
+
+    for item in items:
+        value = "hello"
+        break
+    else:
+        return
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["caller_variable_types"]["value"] == "str"
+    assert call["receiver_type"] == "str"
+
+
+def test_unreachable_assignment_after_return_inside_try_does_not_override_type(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze():
+    value = Path("test.txt")
+
+    try:
+        return
+        value = "hello"
+    finally:
+        pass
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["caller_variable_types"]["value"] == "Path"
+    assert call["receiver_type"] == "Path"
+
+
+def test_try_finally_preserves_normal_path_type(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(flag):
+    value = Path("test.txt")
+
+    try:
+        if flag:
+            value = "hello"
+            return
+    finally:
+        value = value
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["caller_variable_types"]["value"] == "Path"
+
+def test_finally_return_overrides_try_return(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze():
+    value = Path("test.txt")
+
+    try:
+        value = "hello"
+        return
+    finally:
+        value = Path("finally.txt")
+        return
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["caller_variable_types"]["value"] == "Path"
+
+def test_finally_raise_overrides_try_return(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze():
+    value = Path("test.txt")
+
+    try:
+        value = "hello"
+        return
+    finally:
+        value = "finally"
+        raise RuntimeError("stop")
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["caller_variable_types"]["value"] == "str"
+
+def test_try_except_merges_different_variable_types(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze():
+    try:
+        value = Path("test.txt")
+    except Exception:
+        value = "hello"
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert "value" not in call["caller_variable_types"]
+
+    assert (
+        call["resolution_method"]
+        == "unresolved_attribute_call"
+    )
+
+
+def test_try_except_does_not_catch_unmatched_exception(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze():
+    value = Path("test.txt")
+
+    try:
+        raise TypeError("error")
+    except ValueError:
+        value = "hello"
+
+    value.exists()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "value.exists"
+    )
+
+    assert call["caller_variable_types"]["value"] == "Path"
+    assert call["receiver_type"] == "Path"
+
+def test_conditional_imports_do_not_use_last_branch_alias(
+    tmp_path,
+):
+    write_file(tmp_path, "pkg/__init__.py", "")
+
+    write_file(
+        tmp_path,
+        "pkg/one.py",
+        "def run():\n    return 1\n",
+    )
+
+    write_file(
+        tmp_path,
+        "pkg/two.py",
+        "def run():\n    return 2\n",
+    )
+
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+def main(flag):
+    if flag:
+        import pkg.one as helper
+    else:
+        import pkg.two as helper
+
+    helper.run()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "helper.run"
+    )
+
+    # 不能因为最后遍历了 pkg.two，
+    # 就错误地将调用唯一解析到 pkg.two。
+
+    print("Resolution:", call["resolution_method"])
+
+    print(
+        "Candidates:",
+        [
+            item["file"]
+            for item in call["candidate_targets"]
+        ],
+    )
+    assert not (
+        len(call["candidate_targets"]) == 1
+        and call["candidate_targets"][0]["file"]
+        in {"pkg/one.py", "pkg/two.py"}
+    )
+
+def test_conditional_imports_collect_all_possible_targets(
+    tmp_path,
+):
+    write_file(tmp_path, "pkg/__init__.py", "")
+
+    write_file(
+        tmp_path,
+        "pkg/one.py",
+        "def run():\n    return 1\n",
+    )
+
+    write_file(
+        tmp_path,
+        "pkg/two.py",
+        "def run():\n    return 2\n",
+    )
+
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+def main(flag):
+    if flag:
+        import pkg.one as helper
+    else:
+        import pkg.two as helper
+
+    helper.run()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "helper.run"
+    )
+
+    candidate_files = {
+        item["file"]
+        for item in call["candidate_targets"]
+    }
+
+    assert candidate_files == {
+        "pkg/one.py",
+        "pkg/two.py",
+    }
+
+    assert call["resolution_method"] == (
+        "conditional_imported_module"
+    )
+
+
+def test_nested_function_local_conditional_import_does_not_keep_outer_alias(
+    tmp_path,
+):
+    write_file(tmp_path, "pkg/__init__.py", "")
+
+    write_file(
+        tmp_path,
+        "pkg/one.py",
+        "def run():\n    return 1\n",
+    )
+
+    write_file(
+        tmp_path,
+        "pkg/two.py",
+        "def run():\n    return 2\n",
+    )
+
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+def outer():
+    import pkg.one as helper
+
+    def inner(flag):
+        if flag:
+            import pkg.two as helper
+
+        helper.run()
+
+    inner(True)
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "helper.run"
+    )
+
+    assert call["caller_qualified_name"] == "outer.inner"
+
+    assert {
+        item["file"]
+        for item in call["candidate_targets"]
+    } == {"pkg/two.py"}
