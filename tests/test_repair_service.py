@@ -1200,6 +1200,155 @@ def test_approve_patch_application_failure(
         "Patch cannot be applied cleanly"
     )
 
+
+def test_approve_patch_application_exception(
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    """测试补丁应用过程中发生意外异常。"""
+
+    _, task, record, _ = create_review_ready_task(
+        db_session,
+        tmp_path,
+    )
+
+    def fake_apply_patch(**kwargs):
+        raise RuntimeError(
+            "simulated patch application error"
+        )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.apply_patch",
+        fake_apply_patch,
+    )
+
+    with pytest.raises(PatchApplicationError):
+        approve_patch_for_application(
+            db_session,
+            task.id,
+        )
+
+    db_session.refresh(task)
+    db_session.refresh(record)
+
+    # 任务不能一直停留在 applying
+    assert task.status == "failed"
+
+    # 必须记录应用异常
+    assert "simulated patch application error" in (
+        task.error_message
+    )
+
+    # 测试尚未执行
+    assert record.test_status == "not_run"
+
+    # 尚未确认补丁状态，因此不能假装回滚成功
+    assert record.rollback_status == "not_attempted"
+
+    # 必须提示人工检查源码
+    assert "manual inspection" in (
+        record.error_message.lower()
+    )
+
+
+
+def test_approve_patch_application_timeout_unknown(
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    """测试补丁应用结果未知时任务进入失败状态。"""
+
+    _, task, record, _ = create_review_ready_task(
+        db_session,
+        tmp_path,
+    )
+
+    def fake_apply_patch(**kwargs):
+        return SimpleNamespace(
+            applied=False,
+            outcome_unknown=True,
+            message="Patch application timed out",
+        )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.apply_patch",
+        fake_apply_patch,
+    )
+
+    with pytest.raises(PatchApplicationError):
+        approve_patch_for_application(
+            db_session,
+            task.id,
+        )
+
+    db_session.refresh(task)
+    db_session.refresh(record)
+
+    assert task.status == "failed"
+
+    assert record.test_status == "not_run"
+
+    assert record.rollback_status == "not_attempted"
+
+    assert "timed out" in record.error_message.lower()
+
+    assert "manual inspection" in (
+        record.error_message.lower()
+    )
+
+
+
+def test_approve_patch_application_exception_when_persist_fails(
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    """测试补丁应用异常后数据库保存失败的处理。"""
+
+    _, task, record, _ = create_review_ready_task(
+        db_session,
+        tmp_path,
+    )
+
+    def fake_apply_patch(**kwargs):
+        raise RuntimeError("original patch error")
+
+    def fake_finish_repair_attempt(**kwargs):
+        raise RuntimeError("database persistence error")
+
+    monkeypatch.setattr(
+        "app.services.repair_service.apply_patch",
+        fake_apply_patch,
+    )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.finish_repair_attempt",
+        fake_finish_repair_attempt,
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        approve_patch_for_application(
+            db_session,
+            task.id,
+        )
+
+    assert "database persistence error" in str(
+        exc_info.value
+    )
+
+    # 数据库异常应该保留原始补丁异常作为上下文
+    assert isinstance(
+        exc_info.value.__context__,
+        RuntimeError,
+    )
+
+    assert "original patch error" in str(
+        exc_info.value.__context__
+    )
+
+
 def test_reject_patch_review_success(
     db_session,
     tmp_path,

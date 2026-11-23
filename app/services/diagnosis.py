@@ -129,6 +129,7 @@ def diagnose_repository(
         diagnosis=diagnosis,
         repository_path=root,
         changed_line_map=changed_line_map,
+        require_changed_line=problem_context is None,
     )
 
     # 8. 统计验证结果

@@ -21,12 +21,15 @@ class RepairAttemptFinish(BaseModel):
 
     test_output: str | None = None
 
-    test_status: str = "not_run"
+    test_status: Literal[
+        "not_run",
+        "failed",
+        "timeout",
+    ] = "not_run"
 
     task_status: Literal[
-        "completed",
         "failed",
-    ] = "completed"
+    ] = "failed"
 
     error_message: str | None = None
 

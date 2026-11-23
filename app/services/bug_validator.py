@@ -43,14 +43,20 @@ def _match_evidence(
     if not evidence or not evidence.strip():
         return False
 
-    evidence_lines = [
-        _normalize_code_line(item)
-        for item in evidence.splitlines()
-        if item.strip()
-    ]
+    # 同时兼容真实换行符和模型输出的转义换行符
+    evidence_candidates = [evidence]
 
-    if not evidence_lines:
-        return False
+    normalized_evidence = (
+        evidence
+        .replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace("\\r", "\n")
+    )
+
+    if normalized_evidence != evidence:
+        evidence_candidates.append(
+            normalized_evidence
+        )
 
     # 只检查报告行号附近的代码
     start = max(0, line - 1 - radius)
@@ -61,24 +67,43 @@ def _match_evidence(
         for item in lines[start:end]
     ]
 
-    # 单行证据允许匹配源码中的部分内容
-    if len(evidence_lines) == 1:
-        return any(
-            evidence_lines[0] in source_line
-            for source_line in source_lines
-        )
+    # 依次尝试不同格式的证据
+    for candidate in evidence_candidates:
 
-    # 多行证据要求连续匹配
-    for index in range(
-        len(source_lines) - len(evidence_lines) + 1
-    ):
-        if (
-            source_lines[index:index + len(evidence_lines)]
-            == evidence_lines
+        evidence_lines = [
+            _normalize_code_line(item)
+            for item in candidate.splitlines()
+            if item.strip()
+        ]
+
+        if not evidence_lines:
+            continue
+
+        # 单行证据允许匹配源码中的部分内容
+        if len(evidence_lines) == 1:
+
+            if any(
+                evidence_lines[0] in source_line
+                for source_line in source_lines
+            ):
+                return True
+
+            continue
+
+        # 多行证据要求连续匹配
+        for index in range(
+            len(source_lines) - len(evidence_lines) + 1
         ):
-            return True
+            if (
+                source_lines[
+                    index:index + len(evidence_lines)
+                ]
+                == evidence_lines
+            ):
+                return True
 
     return False
+
 
 
 
@@ -86,8 +111,14 @@ def validate_diagnosis(
     diagnosis: RepositoryDiagnosis,
     repository_path: str | Path,
     changed_line_map: dict[str, set[int] | list[int]] | None = None,
+    require_changed_line: bool = True,
 ) -> RepositoryDiagnosis:
-    """对仓库诊断结果进行静态验证，并判断自动修复资格。"""
+    """对仓库诊断结果进行静态验证，并判断自动修复资格。
+
+    require_changed_line:
+        True：仓库变更诊断，要求 Bug 行号属于本次 Git 修改范围。
+        False：问题驱动诊断，不要求 Bug 行号属于本次 Git 修改范围。
+    """
 
     root = Path(repository_path).expanduser().resolve()
 
@@ -198,7 +229,15 @@ def validate_diagnosis(
                         )
 
                 # 5. 检查是否属于本次代码变更
-                if changed_line_map is None:
+                if not require_changed_line:
+                    # 问题驱动诊断不要求 Git 变更行号
+                    changed_line_valid = True
+
+                    messages.append(
+                        "当前为问题驱动诊断模式，不要求 Bug 行号属于本次 Git 变更。"
+                    )
+
+                elif changed_line_map is None:
                     messages.append(
                         "未提供 Git 变更行号，"
                         "无法判断问题是否由本次修改引入。"

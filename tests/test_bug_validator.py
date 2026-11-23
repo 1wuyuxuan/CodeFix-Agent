@@ -1,3 +1,6 @@
+import pytest
+
+from pydantic import ValidationError
 
 from pathlib import Path
 
@@ -272,3 +275,166 @@ def test_repair_not_eligible_for_non_python_file(tmp_path):
     )
 
     assert result.findings[0].repair_eligible is False
+
+
+def test_problem_driven_diagnosis_without_changed_line_map(
+    tmp_path,
+):
+    """问题驱动诊断不要求 Git 变更行号。"""
+
+    create_test_file(tmp_path)
+
+    diagnosis = make_diagnosis(
+        "app/sample.py",
+        2,
+        "def target():",
+    )
+
+    result = validate_diagnosis(
+        diagnosis,
+        tmp_path,
+        require_changed_line=False,
+    )
+
+    finding = result.findings[0]
+
+    assert finding.repair_eligible is True
+
+    # 静态验证通过不代表 Bug 已经最终证实
+    assert finding.validation_status == "needs_review"
+
+    assert any(
+        "问题驱动诊断模式" in message
+        for message in finding.validation_messages
+    )
+
+
+@pytest.mark.parametrize(
+    "line",
+    [0, -1, -5],
+)
+def test_non_positive_line_number_rejected(line):
+    """行号必须大于等于 1。"""
+
+    with pytest.raises(ValidationError):
+        make_diagnosis(
+            "app/sample.py",
+            line,
+            "def target():",
+        )
+
+def test_problem_driven_diagnosis_allows_unchanged_line(
+    tmp_path,
+):
+    """问题驱动诊断不要求 Bug 行号属于本次 Git 修改。"""
+
+    create_test_file(tmp_path)
+
+    diagnosis = make_diagnosis(
+        "app/sample.py",
+        2,
+        "def target():",
+        confidence=0.9,
+    )
+
+    result = validate_diagnosis(
+        diagnosis,
+        tmp_path,
+        changed_line_map={},
+        require_changed_line=False,
+    )
+
+    finding = result.findings[0]
+
+    assert finding.repair_eligible is True
+
+    assert any(
+        "问题驱动诊断模式" in message
+        for message in finding.validation_messages
+    )
+
+
+def test_problem_driven_diagnosis_matches_escaped_multiline_evidence(
+    tmp_path,
+):
+    """测试问题驱动诊断能够匹配带转义换行符的证据。"""
+
+    create_test_file(tmp_path)
+
+    diagnosis = make_diagnosis(
+        "app/sample.py",
+        2,
+        "def target():\\n    return x",
+        confidence=0.9,
+    )
+
+    result = validate_diagnosis(
+        diagnosis,
+        tmp_path,
+        changed_line_map={},
+        require_changed_line=False,
+    )
+
+    finding = result.findings[0]
+
+    assert any(
+        "代码证据" in message and "匹配成功" in message
+        for message in finding.validation_messages
+    )
+
+    assert finding.repair_eligible is True
+
+
+def test_problem_driven_diagnosis_rejects_mismatched_evidence(
+    tmp_path,
+):
+    """问题驱动诊断不能绕过代码证据检查。"""
+
+    create_test_file(tmp_path)
+
+    diagnosis = make_diagnosis(
+        "app/sample.py",
+        2,
+        "def completely_different_function():",
+        confidence=0.95,
+    )
+
+    result = validate_diagnosis(
+        diagnosis,
+        tmp_path,
+        require_changed_line=False,
+    )
+
+    finding = result.findings[0]
+
+    assert finding.repair_eligible is False
+
+    assert any(
+        "未能在报告行号附近找到对应代码证据"
+        in message
+        for message in finding.validation_messages
+    )
+
+def test_problem_driven_diagnosis_matches_escaped_crlf_evidence(
+    tmp_path,
+):
+    """测试兼容转义的 Windows 换行符。"""
+
+    create_test_file(tmp_path)
+
+    diagnosis = make_diagnosis(
+        "app/sample.py",
+        2,
+        "def target():\\r\\n    return x",
+        confidence=0.9,
+    )
+
+    result = validate_diagnosis(
+        diagnosis,
+        tmp_path,
+        require_changed_line=False,
+    )
+
+    finding = result.findings[0]
+
+    assert finding.repair_eligible is True

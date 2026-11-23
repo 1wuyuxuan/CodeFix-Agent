@@ -339,6 +339,55 @@ def test_apply_patch_invalid_timeout(tmp_path):
         )
 
 
+
+def test_apply_patch_timeout_marks_outcome_unknown(
+    tmp_path,
+    monkeypatch,
+):
+    """测试补丁应用超时时明确标记应用结果未知。"""
+
+    root = create_git_repo(tmp_path)
+
+    original_run = subprocess.run
+
+    def fake_run(args, *call_args, **kwargs):
+        command = [str(item) for item in args]
+
+        # 只模拟正式应用补丁阶段超时
+        # 前面的 Git 仓库检查和补丁验证仍然真实执行
+        if command == [
+            "git",
+            "apply",
+            "--whitespace=error",
+        ]:
+            raise subprocess.TimeoutExpired(
+                cmd=args,
+                timeout=kwargs.get("timeout", 10),
+            )
+
+        return original_run(
+            args,
+            *call_args,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        fake_run,
+    )
+
+    result = apply_patch(
+        root,
+        "sample.py",
+        VALID_PATCH,
+    )
+
+    assert result.applied is False
+    assert result.outcome_unknown is True
+    assert "timed out" in result.message.lower()
+
+
 # ==============================
 # 5. 用户已有修改保护
 # ==============================

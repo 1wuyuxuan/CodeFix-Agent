@@ -612,16 +612,93 @@ def approve_patch_for_application(
         db.rollback()
         raise
 
+
     # 使用已有补丁应用模块
-    result = apply_patch(
-        repository_path=repository.local_path,
-        relative_path=target_file,
-        patch_diff=record.patch_diff,
-    )
+    try:
+        result = apply_patch(
+            repository_path=repository.local_path,
+            relative_path=target_file,
+            patch_diff=record.patch_diff,
+        )
+
+    except Exception as exc:
+        # 补丁应用过程中发生意外异常
+        # 此时无法确定源码是否已经发生变化
+
+        error_message = (
+            "Patch application raised an unexpected exception: "
+            f"{type(exc).__name__}: {exc}. "
+            "The patch application outcome is unknown. "
+            "Manual inspection is required."
+        )
+
+        rollback_message = (
+            "Automatic rollback was not attempted because "
+            "the patch application outcome is unknown. "
+            "Manual inspection is required."
+        )
+
+        # 保存失败结果，并将任务状态从 applying 修改为 failed
+        finish_repair_attempt(
+            db=db,
+            repair_task_id=repair_task_id,
+            repair_record_id=record.id,
+            diagnosis=record.diagnosis,
+            root_cause=record.root_cause,
+            patch_diff=record.patch_diff,
+            test_command=None,
+            test_output=error_message,
+            test_status="not_run",
+            task_status="failed",
+            error_message=error_message,
+            rollback_status="not_attempted",
+            rollback_message=rollback_message,
+        )
+
+        # 向上层抛出统一的业务异常
+        raise PatchApplicationError(
+            error_message
+        ) from exc
+
+
+    # 补丁应用结果未知，不能恢复待审核状态
+    if getattr(result, "outcome_unknown", False):
+
+        error_message = (
+            f"{result.message}. "
+            "The patch application outcome is unknown. "
+            "Manual inspection is required."
+        )
+
+        rollback_message = (
+            "Automatic rollback was not attempted because "
+            "the patch application outcome is unknown. "
+            "Manual inspection is required."
+        )
+
+        finish_repair_attempt(
+            db=db,
+            repair_task_id=repair_task_id,
+            repair_record_id=record.id,
+            diagnosis=record.diagnosis,
+            root_cause=record.root_cause,
+            patch_diff=record.patch_diff,
+            test_command=None,
+            test_output=error_message,
+            test_status="not_run",
+            task_status="failed",
+            error_message=error_message,
+            rollback_status="not_attempted",
+            rollback_message=rollback_message,
+        )
+
+        raise PatchApplicationError(
+            error_message
+        )
+
 
     # 补丁应用失败，恢复待审核状态
     if not result.applied:
-
         task.status = "awaiting_review"
         task.error_message = result.message
         record.error_message = result.message
@@ -638,6 +715,7 @@ def approve_patch_for_application(
         raise PatchApplicationError(
             result.message
         )
+
 
     # 补丁应用成功，开始自动执行测试
 

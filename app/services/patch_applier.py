@@ -10,6 +10,7 @@ from app.services.patch_validator import (
 )
 
 
+
 @dataclass(frozen=True)
 class PatchApplyResult:
     """代码补丁应用结果。"""
@@ -19,6 +20,8 @@ class PatchApplyResult:
     message: str
     stdout: str = ""
     stderr: str | None = None
+    outcome_unknown: bool = False
+
 
 
 def _normalize_relative_path(relative_path: str) -> str:
@@ -266,11 +269,13 @@ def apply_patch(
         )
 
 
+
     except subprocess.TimeoutExpired:
         return PatchApplyResult(
             applied=False,
             target_file=normalized_path,
             message="Patch application timed out",
+            outcome_unknown=True,
         )
 
     except FileNotFoundError:
