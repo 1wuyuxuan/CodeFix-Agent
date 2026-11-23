@@ -145,9 +145,13 @@ KNOWN_FACTORY_RETURN_TYPES = {
 
 # 已知外部对象的属性类型
 KNOWN_ATTRIBUTE_TYPES = {
+
     # subprocess.CompletedProcess
-    ("CompletedProcess", "stdout"): "str",
-    ("CompletedProcess", "stderr"): "str",
+    ("CompletedProcessText", "stdout"): "str",
+    ("CompletedProcessText", "stderr"): "str",
+
+    ("CompletedProcessBytes", "stdout"): "bytes",
+    ("CompletedProcessBytes", "stderr"): "bytes",
 
     # OpenAI SDK
     ("OpenAI", "chat"): "OpenAIChat",
@@ -341,6 +345,99 @@ BUILTIN_CONSTRUCTOR_TYPES = {
 }
 
 
+def _infer_subprocess_result_type(
+    node: ast.Call,
+) -> str:
+    """根据 subprocess.run 参数推断输出类型。"""
+
+    text_mode = None
+    universal_newlines = None
+    encoding_mode = None
+    errors_mode = None
+
+    for keyword in node.keywords:
+
+        if keyword.arg in {"text", "universal_newlines"}:
+
+            if (
+                isinstance(keyword.value, ast.Constant)
+                and isinstance(keyword.value.value, bool)
+            ):
+                value = keyword.value.value
+            else:
+                value = None
+
+            if keyword.arg == "text":
+                text_mode = value
+            else:
+                universal_newlines = value
+
+        elif keyword.arg == "encoding":
+
+            if isinstance(keyword.value, ast.Constant):
+                encoding_mode = (
+                    keyword.value.value is not None
+                )
+            else:
+                encoding_mode = None
+
+        elif keyword.arg == "errors":
+
+            if isinstance(keyword.value, ast.Constant):
+                errors_mode = (
+                    keyword.value.value is not None
+                )
+            else:
+                errors_mode = None
+
+    has_unknown_kwargs = any(
+        keyword.arg is None
+        for keyword in node.keywords
+    )
+
+    # 明确启用文本模式
+    if (
+        text_mode is True
+        or universal_newlines is True
+        or encoding_mode is True
+        or errors_mode is True
+    ):
+        return "CompletedProcessText"
+
+    if has_unknown_kwargs:
+        return "CompletedProcess"
+
+    # 检查是否存在无法确定的参数
+    if (
+        text_mode is None
+        and any(k.arg == "text" for k in node.keywords)
+    ):
+        return "CompletedProcess"
+
+    if (
+        universal_newlines is None
+        and any(
+            k.arg == "universal_newlines"
+            for k in node.keywords
+        )
+    ):
+        return "CompletedProcess"
+
+    if (
+        encoding_mode is None
+        and any(k.arg == "encoding" for k in node.keywords)
+    ):
+        return "CompletedProcess"
+
+    if (
+        errors_mode is None
+        and any(k.arg == "errors" for k in node.keywords)
+    ):
+        return "CompletedProcess"
+
+    return "CompletedProcessBytes"
+
+
 def _infer_expression_type(
     node: ast.AST | None,
     variable_types: dict[str, str] | None = None,
@@ -506,6 +603,9 @@ def _infer_expression_type(
         # 属性方法调用
         if isinstance(node.func, ast.Attribute):
             function_name = get_call_name(node.func)
+
+            if function_name == "subprocess.run":
+                return _infer_subprocess_result_type(node)
 
             if function_name in KNOWN_FACTORY_RETURN_TYPES:
                 return KNOWN_FACTORY_RETURN_TYPES[function_name]

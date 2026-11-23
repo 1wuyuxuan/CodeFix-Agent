@@ -2385,3 +2385,202 @@ class B(A):
         call["candidate_targets"][0]["qualified_name"]
         == "A.run"
     )
+
+
+def test_subprocess_run_text_output_type(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+import subprocess
+
+def analyze(command):
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+    )
+    result.stdout.replace("\\n", "")
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    calls = {
+        item["call_name"]: item
+        for item in result["call_sites"]
+    }
+
+    assert calls["result.stdout.replace"]["resolution_method"] == (
+        "builtin_method"
+    )
+
+
+def test_subprocess_run_bytes_output_type(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+import subprocess
+
+def analyze(command):
+    result = subprocess.run(
+        command,
+        capture_output=True,
+    )
+    result.stdout.decode("utf-8")
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    calls = {
+        item["call_name"]: item
+        for item in result["call_sites"]
+    }
+
+    assert calls["result.stdout.decode"]["resolution_method"] == (
+        "builtin_method"
+    )
+
+
+def test_subprocess_run_dynamic_text_mode_is_unknown(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+import subprocess
+
+def analyze(command, use_text_mode):
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=use_text_mode,
+    )
+    result.stdout.replace("\\n", "")
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "result.stdout.replace"
+    )
+
+    assert call["resolution_method"] == "unresolved_attribute_call"
+
+
+def test_subprocess_run_universal_newlines_output_type(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+import subprocess
+
+def analyze(command):
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        universal_newlines=True,
+    )
+    result.stdout.replace("\\n", "")
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    calls = {
+        item["call_name"]: item
+        for item in result["call_sites"]
+    }
+
+    assert calls["result.stdout.replace"]["resolution_method"] == (
+        "builtin_method"
+    )
+
+
+def test_subprocess_run_encoding_none_output_type(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+import subprocess
+
+def analyze(command):
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        encoding=None,
+    )
+    result.stdout.decode("utf-8")
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    calls = {
+        item["call_name"]: item
+        for item in result["call_sites"]
+    }
+
+    assert calls["result.stdout.decode"]["resolution_method"] == (
+        "builtin_method"
+    )
+
+
+def test_subprocess_run_errors_output_type(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+import subprocess
+
+def analyze(command):
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        errors="replace",
+    )
+    result.stdout.replace("\\n", "")
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    calls = {
+        item["call_name"]: item
+        for item in result["call_sites"]
+    }
+
+    assert calls["result.stdout.replace"]["resolution_method"] == (
+        "builtin_method"
+    )
+
+def test_subprocess_run_kwargs_mode_is_unknown(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+import subprocess
+
+def analyze(command, options):
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        **options,
+    )
+    result.stdout.replace("\\n", "")
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "result.stdout.replace"
+    )
+
+    assert call["resolution_method"] == "unresolved_attribute_call"
