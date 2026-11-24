@@ -1,5 +1,6 @@
 import ast
 import builtins
+import pytest
 
 from app.services.dependency_analyzer import (
     analyze_repository_dependencies,
@@ -470,6 +471,114 @@ def analyze(root: Path):
 
     assert call["caller_variable_types"]["file_path"] == "Path"
     assert call["resolution_method"] == "external_instance_method"
+
+
+def test_imported_function_alias_preserves_nested_dict_return_structure(tmp_path):
+    write_file(
+        tmp_path,
+        "pkg/__init__.py",
+        "",
+    )
+
+    write_file(
+        tmp_path,
+        "pkg/result_builder.py",
+        """
+def build_result():
+    return {
+        "call_sites": [
+            {"call_name": "foo"}
+        ]
+    }
+""",
+    )
+
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pkg.result_builder import build_result as create_result
+
+def analyze():
+    result = create_result()
+
+    for call in result["call_sites"]:
+        call.get("call_name")
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "call.get"
+    )
+
+    variable_types = call["caller_variable_types"]
+
+    # 验证函数返回字典结构
+    assert variable_types["result"] == "dict"
+    assert variable_types["result{}"] == "list"
+    assert variable_types["result{}[]"] == "dict"
+
+    # 验证循环变量类型
+    assert variable_types["call"] == "dict"
+
+    # 验证方法调用分类
+    assert call["resolution_method"] == "builtin_method"
+
+
+def test_module_alias_preserves_nested_dict_return_structure(tmp_path):
+    write_file(
+        tmp_path,
+        "pkg/__init__.py",
+        "",
+    )
+
+    write_file(
+        tmp_path,
+        "pkg/result_builder.py",
+        """
+def build_result():
+    return {
+        "call_sites": [
+            {"call_name": "foo"}
+        ]
+    }
+""",
+    )
+
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+import pkg.result_builder as builder
+
+def analyze():
+    result = builder.build_result()
+
+    for call in result["call_sites"]:
+        call.get("call_name")
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "call.get"
+    )
+
+    variable_types = call["caller_variable_types"]
+
+    assert variable_types["result"] == "dict"
+    assert variable_types["result{}"] == "list"
+    assert variable_types["result{}[]"] == "dict"
+    assert variable_types["call"] == "dict"
+
+    assert call["resolution_method"] == "builtin_method"
 
 
 def test_function_return_container_item_type_is_inferred(tmp_path):
@@ -2584,3 +2693,143 @@ def analyze(command, options):
     )
 
     assert call["resolution_method"] == "unresolved_attribute_call"
+
+def test_pytest_tmp_path_fixture_type(tmp_path):
+    write_file(
+        tmp_path,
+        "test_example.py",
+        """
+def test_example(tmp_path):
+    file = tmp_path / "example.py"
+    file.write_text("hello")
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "file.write_text"
+    )
+
+    assert call["receiver_type"] == "Path"
+
+    assert call["resolution_method"] == (
+        "external_instance_method"
+    )
+
+
+def test_pytest_monkeypatch_fixture_type(tmp_path):
+    write_file(
+        tmp_path,
+        "test_example.py",
+        """
+def test_example(monkeypatch):
+    monkeypatch.setattr("module.VALUE", 123)
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "monkeypatch.setattr"
+    )
+
+    assert call["receiver_type"] == "MonkeyPatch"
+
+def test_sqlalchemy_db_session_fixture_type(tmp_path):
+    write_file(
+        tmp_path,
+        "test_example.py",
+        """
+def test_example(db_session):
+    db_session.commit()
+    db_session.refresh(object())
+    db_session.add(object())
+    db_session.expire_all()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    calls = {
+        item["call_name"]: item
+        for item in result["call_sites"]
+    }
+
+    expected_methods = [
+        "db_session.commit",
+        "db_session.refresh",
+        "db_session.add",
+        "db_session.expire_all",
+    ]
+
+    for method in expected_methods:
+        assert calls[method]["receiver_type"] == "Session"
+        assert calls[method]["resolution_method"] == (
+            "external_instance_method"
+        )
+
+
+def test_sqlalchemy_session_scalars_return_type(tmp_path):
+    write_file(
+        tmp_path,
+        "test_example.py",
+        """
+def test_example(db_session):
+    result = db_session.scalars(object())
+    result.all()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    calls = {
+        item["call_name"]: item
+        for item in result["call_sites"]
+    }
+
+    assert calls["db_session.scalars"]["receiver_type"] == "Session"
+
+    assert calls["result.all"]["receiver_type"] == "ScalarResult"
+
+
+@pytest.mark.parametrize(
+    "method_name",
+    [
+        "setattr",
+        "delattr",
+        "setitem",
+        "delitem",
+        "syspath_prepend",
+        "chdir",
+        "undo",
+    ],
+)
+def test_pytest_monkeypatch_methods_are_recognized(
+    tmp_path,
+    method_name,
+):
+    write_file(
+        tmp_path,
+        "test_example.py",
+        f"""
+import pytest
+
+def test_example(monkeypatch):
+    monkeypatch.{method_name}(object(), "value", 1)
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == f"monkeypatch.{method_name}"
+    )
+
+    assert call["resolution_method"] == "external_instance_method"

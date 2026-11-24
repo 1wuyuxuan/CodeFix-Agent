@@ -178,6 +178,8 @@ CALL_RETURN_TYPES = {
     ("Path", "with_suffix"): "Path",
     ("Path", "read_text"): "str",
     ("Path", "read_bytes"): "bytes",
+    # SQLAlchemy Session
+    ("Session", "scalars"): "ScalarResult",
 
 # OpenAI SDK
 ("OpenAICompletions", "create"): "ChatCompletion",
@@ -216,6 +218,19 @@ CALL_RETURN_TYPES = {
     # OpenAI SDK
     ("OpenAICompletions", "create"): "ChatCompletion",
 
+}
+
+# 已知外部对象的方法（不依赖返回值类型）
+KNOWN_EXTERNAL_METHODS = {
+    "MonkeyPatch": {
+        "setattr",
+        "delattr",
+        "setitem",
+        "delitem",
+        "syspath_prepend",
+        "chdir",
+        "undo",
+    },
 }
 
 
@@ -342,6 +357,19 @@ BUILTIN_CONSTRUCTOR_TYPES = {
     "str": "str",
     "tuple": "tuple",
     "type": "type",
+}
+
+# pytest 常见内置 Fixture 类型
+KNOWN_FIXTURE_TYPES = {
+    "tmp_path": "Path",
+    "tmp_path_factory": "TempPathFactory",
+    "monkeypatch": "MonkeyPatch",
+    "caplog": "LogCaptureFixture",
+    "capsys": "CaptureFixture",
+    "capfd": "CaptureFixture",
+
+    # SQLAlchemy
+    "db_session": "Session",
 }
 
 
@@ -642,12 +670,13 @@ def _infer_expression_type(
 
             # 字典 get() 方法的返回类型推断
             if node.func.attr == "get":
-                # 优先根据 TypedDict 字段注解推断
+
+                # 1. 优先根据 TypedDict 字段注解推断
                 if (
-                    receiver_type
-                    and node.args
-                    and isinstance(node.args[0], ast.Constant)
-                    and isinstance(node.args[0].value, str)
+                        receiver_type
+                        and node.args
+                        and isinstance(node.args[0], ast.Constant)
+                        and isinstance(node.args[0].value, str)
                 ):
                     fields = class_field_types.get(
                         receiver_type.rsplit(".", 1)[-1],
@@ -661,7 +690,19 @@ def _infer_expression_type(
                     if field_type:
                         return field_type
 
-                # 没有字段注解时，根据默认值推断
+                # 2. 普通字典：根据已记录的 Value 类型推断
+                dict_value_type = _infer_dict_value_type(
+                    node.func.value,
+                    variable_types,
+                    function_return_types,
+                    class_field_types,
+                    depth=1,
+                )
+
+                if dict_value_type:
+                    return dict_value_type
+
+                # 3. 无法推断时，根据默认值推断
                 default_node = (
                     node.args[1]
                     if len(node.args) >= 2
@@ -1004,6 +1045,27 @@ def _infer_iterable_item_type(
             ):
                 return left_item_type
 
+    # 字典下标访问，例如 result["call_sites"]
+    # 根据字典 Value 的容器元素类型推断列表元素
+    if isinstance(node, ast.Subscript):
+
+        root_name = get_root_name(node)
+
+        subscript_depth = 0
+        current = node
+
+        while isinstance(current, ast.Subscript):
+            subscript_depth += 1
+            current = current.value
+
+        if root_name:
+            item_type = variable_types.get(
+                f"{root_name}" + "{}" * subscript_depth + "[]"
+            )
+
+            if item_type:
+                return item_type
+
     # 变量的容器元素类型
     root_name = get_root_name(node)
 
@@ -1014,32 +1076,32 @@ def _infer_iterable_item_type(
 
     # 列表、元组、集合字面量
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        if node.elts:
-            return _infer_expression_type(
-                node.elts[0],
+        if not node.elts:
+            return None
+
+        item_types = [
+            _infer_expression_type(
+                element,
                 variable_types,
                 function_return_types,
                 class_field_types,
             )
+            for element in node.elts
+        ]
 
-    # 推断字典推导式、列表推导式等的元素类型
-    if isinstance(node, ast.ListComp):
-        return _infer_expression_type(
-            node.elt,
-            variable_types,
-            function_return_types,
-            class_field_types,
-        )
+        # 所有元素类型一致时，保留具体类型
+        if all(
+            item_type is not None
+            and item_type == item_types[0]
+            for item_type in item_types
+        ):
+            return item_types[0]
 
-    if isinstance(node, ast.GeneratorExp):
-        return _infer_expression_type(
-            node.elt,
-            variable_types,
-            function_return_types,
-            class_field_types,
-        )
+        # 存在不同类型或部分元素无法确定时，使用 Any
+        if any(item_type is not None for item_type in item_types):
+            return "Any"
 
-    return None
+        return None
 
 
 
@@ -1058,6 +1120,7 @@ def _infer_dict_value_type(
 
     if node is None or depth < 1:
         return None
+
 
     # 处理已经记录类型的变量及属性
     if isinstance(node, (ast.Name, ast.Attribute)):
@@ -1147,6 +1210,15 @@ def _infer_dict_value_type(
             depth - 1,
         )
 
+    # 处理函数调用返回的字典结构
+    if isinstance(node, ast.Call):
+        function_name = get_call_name(node.func)
+
+        if function_name:
+            return function_return_types.get(
+                f"{function_name}" + "{}" * depth
+            )
+
     # 处理普通字典字面量
     if isinstance(node, ast.Dict):
         if depth == 1:
@@ -1192,6 +1264,68 @@ class _FlowExitState:
     annotated_names: set[str]
     exception_type: str | None = None
 
+def _infer_dict_value_item_type(
+    node: ast.AST | None,
+    variable_types: dict[str, str] | None = None,
+    function_return_types: dict[str, str] | None = None,
+    depth: int = 1,
+) -> str | None:
+    """推断字典 Value 为容器时，其内部元素的类型。"""
+
+    variable_types = variable_types or {}
+    function_return_types = function_return_types or {}
+
+    if node is None or depth < 1:
+        return None
+
+    # 处理函数调用返回的容器元素类型
+    if isinstance(node, ast.Call):
+        function_name = get_call_name(node.func)
+
+        if function_name:
+            return function_return_types.get(
+                f"{function_name}" + "{}" * depth + "[]"
+            )
+
+    if isinstance(node, ast.Dict):
+        if depth == 1:
+            item_types = [
+                _infer_iterable_item_type(
+                    value,
+                    variable_types,
+                    function_return_types,
+                )
+                for value in node.values
+            ]
+        else:
+            item_types = [
+                _infer_dict_value_item_type(
+                    value,
+                    variable_types,
+                    function_return_types,
+                    depth - 1,
+                )
+                for value in node.values
+            ]
+
+        if (
+            item_types
+            and all(
+                item is not None and item == item_types[0]
+                for item in item_types
+            )
+        ):
+            return item_types[0]
+
+    if isinstance(node, (ast.Name, ast.Attribute)):
+        container_name = get_call_name(node)
+
+        if container_name:
+            return variable_types.get(
+                f"{container_name}" + "{}" * depth + "[]"
+            )
+
+    return None
 
 def _exception_handler_match(
     exception_type: str | None,
@@ -1361,7 +1495,7 @@ class _VariableTypeCollector(ast.NodeVisitor):
         ] = dict(class_field_item_types or {})
 
     def visit_Call(self, node: ast.Call):
-        """记录函数调用发生时的接收对象类型和变量类型。"""
+        """记录函数调用类型，并推断列表 append/extend 的元素类型。"""
 
         if isinstance(node.func, ast.Attribute):
             receiver_type = _infer_expression_type(
@@ -1373,14 +1507,79 @@ class _VariableTypeCollector(ast.NodeVisitor):
 
             self.call_receiver_types[id(node)] = receiver_type
 
-        # 在参数表达式执行前保存变量类型。
-        # 因为 Python 会先确定调用对象，再计算参数。
+        # 保留原来的调用点类型快照
         self.call_variable_types[id(node)] = dict(
             self.types
         )
 
-        # 遍历函数表达式和参数，处理嵌套调用及 NamedExpr。
+        # 先遍历调用对象和参数
         self.generic_visit(node)
+
+        # 只处理属性方法调用
+        if not isinstance(node.func, ast.Attribute):
+            return
+
+        method_name = node.func.attr
+
+        # 只处理列表的 append 和 extend
+        if method_name not in {"append", "extend"}:
+            return
+
+        if not node.args:
+            return
+
+        # 确认接收对象是列表
+        receiver_type = _infer_expression_type(
+            node.func.value,
+            self.types,
+            self.function_return_types,
+            self.class_field_types,
+        )
+
+        if receiver_type != "list":
+            return
+
+        # 获取列表变量名称
+        receiver_name = self._target_name(
+            node.func.value
+        )
+
+        if not receiver_name:
+            return
+
+        # append：直接推断添加元素的类型
+        if method_name == "append":
+            item_type = _infer_expression_type(
+                node.args[0],
+                self.types,
+                self.function_return_types,
+                self.class_field_types,
+            )
+
+        # extend：推断被扩展列表中的元素类型
+        else:
+            item_type = _infer_iterable_item_type(
+                node.args[0],
+                self.types,
+                self.function_return_types,
+                self.function_return_item_types,
+                self.class_field_types,
+                self.class_field_item_types,
+            )
+
+        # 记录列表元素类型
+        if item_type:
+            item_key = f"{receiver_name}[]"
+
+            existing_type = self.types.get(item_key)
+
+            if existing_type is None:
+                self.types[item_key] = item_type
+
+            elif existing_type != item_type:
+                # 出现不同元素类型时，将元素类型扩大为 Any。
+                # 后续追加元素时继续保留 Any，避免错误恢复为单一类型。
+                self.types[item_key] = "Any"
 
     @staticmethod
     def _target_name(target: ast.AST) -> str | None:
@@ -1449,8 +1648,9 @@ class _VariableTypeCollector(ast.NodeVisitor):
             self.class_field_item_types,
         )
 
-        # 3. 推断字典 Value 类型
+        # 3. 推断字典 Value 类型及其容器元素类型
         dict_value_types = []
+        dict_value_item_types = []
 
         depth = 1
 
@@ -1467,6 +1667,18 @@ class _VariableTypeCollector(ast.NodeVisitor):
                 break
 
             dict_value_types.append(value_type)
+
+            # 如果当前 Value 是列表、元组等容器，
+            # 进一步推断其内部元素类型
+            dict_value_item_type = _infer_dict_value_item_type(
+                node.value,
+                self.types,
+                self.function_return_types,
+                depth,
+            )
+
+            dict_value_item_types.append(dict_value_item_type)
+
             depth += 1
 
         # 先分析右侧表达式，保留赋值前的变量类型
@@ -1511,14 +1723,19 @@ class _VariableTypeCollector(ast.NodeVisitor):
             if item_type:
                 self.types[f"{target_name}[]"] = item_type
 
-            # 9. 记录新的字典 Value 类型
+            # 9. 记录新的字典 Value 类型及其容器元素类型
             for depth, value_type in enumerate(
-                dict_value_types,
-                start=1,
+                    dict_value_types,
+                    start=1,
             ):
-                self.types[
-                    f"{target_name}" + "{}" * depth
-                ] = value_type
+                dict_key = f"{target_name}" + "{}" * depth
+
+                self.types[dict_key] = value_type
+
+                dict_value_item_type = dict_value_item_types[depth - 1]
+
+                if dict_value_item_type:
+                    self.types[f"{dict_key}[]"] = dict_value_item_type
 
     def visit_NamedExpr(self, node: ast.NamedExpr):
         """处理海象运算符，并及时更新变量类型。"""
@@ -1960,11 +2177,66 @@ class _VariableTypeCollector(ast.NodeVisitor):
             node.orelse
         )
 
+        # 8.1 收集循环中可能新增的列表元素类型
+        container_type_states = [original_types]
+
+        container_type_states.extend(
+            state_types
+            for state_types, _ in body_states
+        )
+
+        container_type_states.extend(
+            state_types
+            for state_types, _ in break_states
+        )
+
+        # 加入执行 else 后的类型状态
+        container_type_states.append(
+            self.types.copy()
+        )
+
+        loop_item_types = {}
+
+        # 当前先处理直接列表的元素类型
+        container_item_keys = {
+            key
+            for state in container_type_states
+            for key in state
+            if (
+                key.endswith("[]")
+                and key.count("[]") == 1
+                and "{}" not in key
+            )
+        }
+
+        for key in container_item_keys:
+
+            candidates = {
+                state[key]
+                for state in container_type_states
+                if key in state
+            }
+
+            # 只有所有已知元素类型一致时才保留
+            if len(candidates) == 1:
+                loop_item_types[key] = next(
+                    iter(candidates)
+                )
+
         # 9. 合并正常结束和 break 退出两种情况
         self._merge_loop_exit_states(
             break_states,
             include_normal_exit=not else_terminated,
         )
+
+        # 9.1 恢复循环中新增的列表元素类型
+        for key, item_type in loop_item_types.items():
+
+            variable_name = key[:-2]
+
+            # 只有变量最终仍然是列表时才保留元素类型
+            if self.types.get(variable_name) == "list":
+                self.types[key] = item_type
 
         # 10. 如果 else 已终止，且不存在 break 路径，
         # 则整个循环语句终止
@@ -2678,6 +2950,11 @@ def _collect_variable_types(
                 collector.types[argument.arg] = type_name
                 collector.annotated_names.add(argument.arg)
 
+            elif argument.arg in KNOWN_FIXTURE_TYPES:
+                collector.types[argument.arg] = (
+                    KNOWN_FIXTURE_TYPES[argument.arg]
+                )
+
             item_type = _annotation_element_type_name(
                 argument.annotation
             )
@@ -2791,6 +3068,9 @@ def _collect_function_return_types(
         inferred_types = set()
         inferred_item_types = set()
 
+        # 保存每条返回路径的嵌套字典结构
+        inferred_dict_structures = []
+
         for return_node in return_collector.values:
             inferred_type = _infer_expression_type(
                 return_node,
@@ -2811,6 +3091,37 @@ def _collect_function_return_types(
             if inferred_item_type:
                 inferred_item_types.add(inferred_item_type)
 
+            # 提取返回表达式中的嵌套字典结构
+            structure = {}
+            depth = 1
+
+            while True:
+                value_type = _infer_dict_value_type(
+                    return_node,
+                    local_types,
+                    available_return_types,
+                    depth=depth,
+                )
+
+                if value_type is None:
+                    break
+
+                structure["{}" * depth] = value_type
+
+                item_type = _infer_dict_value_item_type(
+                    return_node,
+                    local_types,
+                    available_return_types,
+                    depth=depth,
+                )
+
+                if item_type:
+                    structure["{}" * depth + "[]"] = item_type
+
+                depth += 1
+
+            inferred_dict_structures.append(structure)
+
         if len(inferred_types) == 1:
             return_candidates[function_node.name].add(
                 next(iter(inferred_types))
@@ -2820,6 +3131,24 @@ def _collect_function_return_types(
             item_candidates[function_node.name].add(
                 next(iter(inferred_item_types))
             )
+
+        # 只保留所有返回路径中都一致的嵌套结构
+        if inferred_dict_structures:
+            common_keys = set(inferred_dict_structures[0])
+
+            for structure in inferred_dict_structures[1:]:
+                common_keys.intersection_update(structure)
+
+            for structure_key in common_keys:
+                structure_types = {
+                    structure[structure_key]
+                    for structure in inferred_dict_structures
+                }
+
+                if len(structure_types) == 1:
+                    return_candidates[
+                        f"{function_node.name}{structure_key}"
+                    ].add(next(iter(structure_types)))
 
     return_types = {
         name: next(iter(values))
@@ -2877,13 +3206,24 @@ def _build_file_function_return_types(
             {},
         )
 
-        return_type = target_types.get(
-            original_name,
-            global_return_types.get(original_name),
-        )
+        # 同步映射函数本身及其嵌套字典结构
+        # 先使用全局唯一类型，再使用目标模块的精确结果覆盖
+        for source_types in (
+                global_return_types,
+                target_types,
+        ):
+            for source_name, return_type in source_types.items():
 
-        if return_type:
-            result[local_name] = return_type
+                if source_name == original_name:
+                    suffix = ""
+
+                elif source_name.startswith(original_name + "{}"):
+                    suffix = source_name[len(original_name):]
+
+                else:
+                    continue
+
+                result[f"{local_name}{suffix}"] = return_type
 
     # import package.module as alias
     module_targets = dict(import_info["module_aliases"])
@@ -4693,6 +5033,13 @@ def resolve_call_targets(
             ):
                 return [], "builtin_method"
 
+            # 识别已知外部对象的方法
+            if target_name in KNOWN_EXTERNAL_METHODS.get(
+                    receiver_type,
+                    set(),
+            ):
+                return [], "external_instance_method"
+
             # 再识别其他已知标准库对象的方法
             if (receiver_type, target_name) in CALL_RETURN_TYPES:
                 return [], "external_instance_method"
@@ -4780,6 +5127,13 @@ def resolve_call_targets(
         if receiver_type in BUILTIN_METHODS:
             if target_name in BUILTIN_METHODS[receiver_type]:
                 return [], "builtin_method"
+
+        # 识别已知外部对象的方法
+        if target_name in KNOWN_EXTERNAL_METHODS.get(
+                receiver_type,
+                set(),
+        ):
+            return [], "external_instance_method"
 
         # 再识别其他已知标准库对象的方法
         if (receiver_type, target_name) in CALL_RETURN_TYPES:
