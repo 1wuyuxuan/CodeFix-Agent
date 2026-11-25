@@ -27,6 +27,10 @@ class RepairRecordCreate(BaseModel):
 
     patch_diff: str | None = None
 
+    target_file: str | None = None
+
+    source_file_hash: str | None = None
+
     test_command: str | None = None
 
     test_output: str | None = None
@@ -57,6 +61,9 @@ class RepairRecordRead(BaseModel):
     diagnosis: str
     root_cause: str | None
     patch_diff: str | None
+    target_file: str | None = None
+
+    source_file_hash: str | None = None
 
     test_command: str | None
     test_output: str | None

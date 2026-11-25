@@ -7,6 +7,7 @@ from pathlib import Path
 from app.schemas.diagnosis import RepositoryDiagnosis
 from app.services.bug_validator import validate_diagnosis
 
+from app.services.bug_validator import _match_evidence
 
 def make_diagnosis(
     relative_path: str,
@@ -438,3 +439,30 @@ def test_problem_driven_diagnosis_matches_escaped_crlf_evidence(
     finding = result.findings[0]
 
     assert finding.repair_eligible is True
+
+
+def test_match_evidence_with_source_and_test_expectations():
+
+    source_lines = [
+        "def add(a: int, b: int) -> int:",
+        "    return a - b",
+    ]
+
+    evidence = """
+    example.py 第 1-2 行：
+
+    def add(a: int, b: int) -> int:
+        return a - b
+
+    测试期望（tests/test_example.py）：
+
+    assert add(2, 3) == 5
+    assert add(-2, -3) == -5
+    assert add(0, 3) == 3
+    """
+
+    assert _match_evidence(
+        lines=source_lines,
+        evidence=evidence,
+        line=2,
+    )

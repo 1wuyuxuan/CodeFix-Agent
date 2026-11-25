@@ -644,3 +644,63 @@ def test_rollback_patch_rejects_conflicting_user_changes(
 
     # 回滚失败时必须保留用户修改
     assert source.read_bytes() == modified_content
+
+
+def test_rollback_patch_timeout_marks_outcome_unknown(
+    tmp_path,
+    monkeypatch,
+):
+    """测试回滚超时时明确标记回滚结果未知。"""
+
+    root = create_git_repo(tmp_path)
+
+    # 先真实应用补丁
+    apply_result = apply_patch(
+        root,
+        "sample.py",
+        VALID_PATCH,
+    )
+
+    assert apply_result.applied is True
+
+    original_run = subprocess.run
+
+    def fake_run(args, *call_args, **kwargs):
+        command = [str(item) for item in args]
+
+        # 只模拟正式执行反向补丁时发生超时
+        # 前面的 Git 检查和反向补丁验证仍然真实执行
+        if command == [
+            "git",
+            "apply",
+            "--reverse",
+            "--whitespace=error",
+        ]:
+            raise subprocess.TimeoutExpired(
+                cmd=args,
+                timeout=kwargs.get("timeout", 10),
+            )
+
+        return original_run(
+            args,
+            *call_args,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        fake_run,
+    )
+
+    # 执行回滚
+    result = rollback_patch(
+        root,
+        "sample.py",
+        VALID_PATCH,
+    )
+
+    assert result.applied is False
+    assert result.outcome_unknown is True
+    assert "timed out" in result.message.lower()
+    assert "outcome is unknown" in result.message.lower()

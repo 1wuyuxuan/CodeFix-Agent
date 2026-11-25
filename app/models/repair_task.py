@@ -106,7 +106,7 @@ class RepairTask(Base):
         nullable=True,
     )
 
-    # 任务完成时间
+    # 任务结束时间
     completed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,

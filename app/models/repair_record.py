@@ -78,6 +78,24 @@ class RepairRecord(Base):
         nullable=True,
     )
 
+    # 补丁对应的目标文件
+    target_file: Mapped[str | None] = mapped_column(
+        String(500),
+        nullable=True,
+    )
+
+    # 生成补丁时的目标源码 SHA-256
+    source_file_hash: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+    )
+
+    # 生成补丁时的目标源码 SHA-256
+    source_file_hash: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+    )
+
     # 执行的测试命令
     test_command: Mapped[str | None] = mapped_column(
         Text,

@@ -437,11 +437,17 @@ def rollback_patch(
             errors="replace",
         )
 
+
     except subprocess.TimeoutExpired:
         return PatchApplyResult(
             applied=False,
             target_file=normalized_path,
-            message="Patch rollback timed out",
+            message=(
+                "Patch rollback timed out. "
+                "The rollback outcome is unknown. "
+                "Manual inspection is required."
+            ),
+            outcome_unknown=True,
         )
 
     except FileNotFoundError:

@@ -1,4 +1,6 @@
 import shlex
+import hashlib
+from pathlib import Path
 
 from app.services.patch_applier import (
     apply_patch,
@@ -31,6 +33,7 @@ from app.schemas.repair_task import (
     RepairTaskUpdate,
 )
 
+from app.services.git_analyzer import get_repository_info
 
 # ============================
 # 1. 自定义异常
@@ -271,6 +274,7 @@ def finish_repair_attempt(
         "not_attempted",
         "succeeded",
         "failed",
+        "unknown",
     ] = "not_attempted",
     rollback_message: str | None = None,
 ) -> tuple[RepairTask, RepairRecord]:
@@ -559,6 +563,42 @@ def _extract_patch_target_file(
 
     return old_path[2:]
 
+def verify_source_file_hash(
+    repository_path: str | Path,
+    target_file: str,
+    expected_hash: str,
+) -> bool:
+    """
+    检查目标源码是否与生成补丁时保持一致。
+    """
+
+    if not expected_hash:
+        raise ValueError(
+            "Source file hash is missing. "
+            "Please regenerate the patch."
+        )
+
+    root = Path(repository_path).expanduser().resolve()
+
+    target = (root / target_file).resolve()
+
+    try:
+        target.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(
+            "Target file is outside the repository."
+        ) from exc
+
+    if not target.is_file():
+        raise FileNotFoundError(
+            f"Target source file does not exist: {target_file}"
+        )
+
+    current_hash = hashlib.sha256(
+        target.read_bytes()
+    ).hexdigest()
+
+    return current_hash == expected_hash
 
 def approve_patch_for_application(
     db: Session,
@@ -596,9 +636,62 @@ def approve_patch_for_application(
             "Repository local_path is not configured"
         )
 
+    # 检查补丁生成后仓库是否发生变化
+    repository_info = get_repository_info(
+        repository.local_path,
+    )
+
+    if (
+            task.branch_name
+            and repository_info["branch"] != task.branch_name
+    ):
+        raise PatchApplicationError(
+            "Git branch changed after patch generation."
+        )
+
+    if (
+            task.base_commit
+            and repository_info["current_commit"] != task.base_commit
+    ):
+        raise PatchApplicationError(
+            "Git commit changed after patch generation. "
+            "Please regenerate the patch."
+        )
+
     target_file = _extract_patch_target_file(
         record.patch_diff
     )
+    # 检查补丁记录中的目标文件是否一致
+    if not record.target_file:
+        raise PatchApplicationError(
+            "Target file information is missing. "
+            "Please regenerate the patch."
+        )
+
+    if record.target_file != target_file:
+        raise PatchApplicationError(
+            "Patch target file does not match "
+            "the recorded target file."
+        )
+
+    # 检查目标源码是否发生变化
+    try:
+        source_matches = verify_source_file_hash(
+            repository_path=repository.local_path,
+            target_file=record.target_file,
+            expected_hash=record.source_file_hash,
+        )
+
+    except (ValueError, FileNotFoundError) as exc:
+        raise PatchApplicationError(
+            f"Source file verification failed: {exc}"
+        ) from exc
+
+    if not source_matches:
+        raise PatchApplicationError(
+            "Source file has changed since patch generation. "
+            "Please regenerate the patch."
+        )
 
     # 先持久化应用状态，避免应用过程中任务仍显示待审核
     task.status = "applying"
@@ -767,8 +860,6 @@ def approve_patch_for_application(
         # 保存原始测试输出
         test_output = test_result.output or ""
 
-
-
     # 3. 测试失败或超时时，自动尝试回滚补丁
     if test_status != "passed":
 
@@ -779,7 +870,20 @@ def approve_patch_for_application(
                 patch_diff=record.patch_diff,
             )
 
-            if rollback_result.applied:
+            # 优先判断回滚结果是否未知
+            if getattr(rollback_result, "outcome_unknown", False):
+
+                rollback_status = "unknown"
+
+                rollback_message = (
+                    "Automatic rollback outcome is unknown. "
+                    "The repository may contain partially "
+                    "or fully applied changes. "
+                    "Manual inspection is required."
+                )
+
+            elif rollback_result.applied:
+
                 rollback_status = "succeeded"
 
                 rollback_message = (
@@ -804,24 +908,27 @@ def approve_patch_for_application(
 
         except Exception as exc:
 
-            rollback_status = "failed"
+            # 出现意外异常时，不能确定源码是否已经恢复
+            rollback_status = "unknown"
 
             rollback_message = (
                 "Automatic rollback raised an unexpected "
                 f"exception: {type(exc).__name__}: {exc}. "
-                "Manual intervention is required."
+                "The rollback outcome is unknown. "
+                "Manual inspection is required."
             )
 
         # 4. 将回滚结果追加到测试日志
         test_output += (
-            "\n\n[Automatic Rollback]\n"
-            + rollback_message
+                "\n\n[Automatic Rollback]\n"
+                + rollback_message
         )
 
         # 5. 同时记录测试失败和回滚结果
         error_message = (
             f"{error_message} {rollback_message}"
         )
+
 
     # 6. 根据测试结果确定任务最终状态
     task_status = (
@@ -845,10 +952,8 @@ def approve_patch_for_application(
         error_message=error_message,
         rollback_status=rollback_status,
         rollback_message=rollback_message,
+
     )
-
-
-
 
 # ============================
 # 12. 人工拒绝补丁

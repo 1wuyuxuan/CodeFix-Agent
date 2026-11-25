@@ -1,5 +1,6 @@
 import logging
 import shlex
+import hashlib
 
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath, PurePosixPath
@@ -27,6 +28,7 @@ class PatchGenerationResult:
     total_tokens: int
     finish_reason: str | None
     latency_ms: float
+    source_file_hash: str
 
 
 def _resolve_target_file(
@@ -76,26 +78,36 @@ def _resolve_target_file(
     return root, target, pure_path.as_posix()
 
 
+
 def _read_source_excerpt(
     file_path: Path,
     target_line: int | None,
     max_source_lines: int = 120,
     max_source_chars: int = 12000,
-) -> str:
-    """读取 Bug 附近的源码，并添加行号。"""
+) -> tuple[str, str]:
+    """读取 Bug 附近的源码，并计算原始文件 SHA-256。"""
 
     if max_source_lines < 1 or max_source_chars < 1:
         raise ValueError("Source limits must be positive")
 
-    content = file_path.read_text(
-        encoding="utf-8-sig",
+    # 只读取一次原始文件，确保哈希与源码内容一致
+    raw_content = file_path.read_bytes()
+
+    source_file_hash = hashlib.sha256(
+        raw_content
+    ).hexdigest()
+
+    content = raw_content.decode(
+        "utf-8-sig",
         errors="replace",
     )
 
     lines = content.splitlines()
 
     if not lines:
-        raise PatchGenerationError("Target source file is empty")
+        raise PatchGenerationError(
+            "Target source file is empty"
+        )
 
     if isinstance(target_line, int) and target_line > 0:
         center = min(target_line, len(lines))
@@ -129,7 +141,8 @@ def _read_source_excerpt(
             + "\n...[source excerpt truncated]"
         )
 
-    return excerpt
+    return excerpt, source_file_hash
+
 
 
 def _build_repair_prompt(
@@ -420,7 +433,7 @@ def generate_patch(
         relative_path,
     )
 
-    source_excerpt = _read_source_excerpt(
+    source_excerpt, source_file_hash = _read_source_excerpt(
         target_file,
         finding.get("line"),
         max_source_lines=max_source_lines,
@@ -485,4 +498,5 @@ def generate_patch(
         total_tokens=response.total_tokens,
         finish_reason=response.finish_reason,
         latency_ms=response.latency_ms,
+        source_file_hash=source_file_hash,
     )

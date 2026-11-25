@@ -44,6 +44,10 @@ from app.services.repair_service import (
     PatchApplicationError,
 )
 
+from app.services.repair_workflow import (
+    run_repair_workflow,
+)
+
 router = APIRouter(
     prefix="/api/v1/repair-tasks",
     tags=["Repair Tasks"],
@@ -196,6 +200,13 @@ def start_repair(
         task, record = start_repair_attempt(
             db,
             repair_task_id,
+        )
+
+        # 启动真正的自动修复工作流
+        task, record = run_repair_workflow(
+            db=db,
+            task=task,
+            record=record,
         )
 
         return {
@@ -386,7 +397,7 @@ def read_pending_repair_review(
             detail=str(exc),
         ) from exc
 
-# 9. 人工批准补丁并应用
+# 11. 人工批准补丁并应用
 @router.post(
     "/{repair_task_id}/approve",
     response_model=RepairAttemptResponse,
@@ -443,7 +454,7 @@ def approve_repair_patch(
         ) from exc
 
 
-# 10. 人工拒绝补丁
+# 12. 人工拒绝补丁
 @router.post(
     "/{repair_task_id}/reject",
     response_model=RepairAttemptResponse,

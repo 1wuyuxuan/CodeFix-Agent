@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 
 import pytest
+import hashlib
+import subprocess
 
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
@@ -1052,16 +1054,60 @@ def create_review_ready_task(db, tmp_path):
     repository.local_path = str(tmp_path)
     db.commit()
 
+    # 1. 初始化真实 Git 仓库
+    def run_git(*args):
+        return subprocess.run(
+            ["git", *args],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    run_git("init", "-b", "main")
+
+    # 2. 配置测试专用 Git 用户
+    run_git("config", "user.name", "CodeFix Test")
+    run_git("config", "user.email", "test@codefix.local")
+
+    # 3. 创建初始测试文件
+    app_dir = tmp_path / "app"
+    app_dir.mkdir(parents=True, exist_ok=True)
+
+    example_file = app_dir / "example.py"
+    example_file.write_text(
+        'print("old")\n',
+        encoding="utf-8",
+    )
+
+    # 4. 创建初始提交
+    run_git("add", "app/example.py")
+    run_git("commit", "-m", "Initial test commit")
+
+    base_commit = run_git(
+        "rev-parse",
+        "HEAD",
+    ).stdout.strip()
+
+    # 5. 创建修复任务
     task = create_test_task(
         db,
         repository.id,
     )
 
+    task.branch_name = "main"
+    task.base_commit = base_commit
+
+    db.commit()
+    db.refresh(task)
+
+    # 6. 启动修复轮次
     task, record = start_repair_attempt(
         db,
         task.id,
     )
 
+    # 7. 准备测试补丁
     patch_diff = """diff --git a/app/example.py b/app/example.py
 index 1111111..2222222 100644
 --- a/app/example.py
@@ -1071,6 +1117,7 @@ index 1111111..2222222 100644
 +print("new")
 """
 
+    # 8. 提交人工审核
     task, record = submit_patch_for_review(
         db,
         task.id,
@@ -1078,6 +1125,15 @@ index 1111111..2222222 100644
         diagnosis="Example bug diagnosis",
         patch_diff=patch_diff,
     )
+    # 9. 保存补丁对应的目标文件和原始源码哈希
+    record.target_file = "app/example.py"
+
+    record.source_file_hash = hashlib.sha256(
+        example_file.read_bytes()
+    ).hexdigest()
+
+    db.commit()
+    db.refresh(record)
 
     return repository, task, record, patch_diff
 
@@ -1158,6 +1214,135 @@ def test_approve_patch_for_application_success(
     assert calls["patch_diff"] == patch_diff
     assert calls["test_repository_path"] == str(tmp_path)
 
+def test_approve_rejects_modified_source_file(
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    """测试补丁生成后源码被修改时拒绝应用。"""
+
+    from app.services.repair_service import (
+        PatchApplicationError,
+    )
+
+    _, task, _, _ = create_review_ready_task(
+        db_session,
+        tmp_path,
+    )
+
+    # 模拟人工审核期间源码发生变化
+    source_file = tmp_path / "app" / "example.py"
+
+    source_file.write_text(
+        'print("modified")\n',
+        encoding="utf-8",
+    )
+
+    def unexpected_apply(**kwargs):
+        pytest.fail("Modified source must not be patched")
+
+    monkeypatch.setattr(
+        "app.services.repair_service.apply_patch",
+        unexpected_apply,
+    )
+
+    with pytest.raises(
+        PatchApplicationError,
+        match="Source file has changed",
+    ):
+        approve_patch_for_application(
+            db_session,
+            task.id,
+        )
+
+    db_session.refresh(task)
+
+    assert task.status == "awaiting_review"
+
+
+def test_approve_rejects_missing_source_hash(
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    """测试源码哈希缺失时拒绝应用补丁。"""
+
+    from app.services.repair_service import (
+        PatchApplicationError,
+    )
+
+    _, task, record, _ = create_review_ready_task(
+        db_session,
+        tmp_path,
+    )
+
+    # 模拟历史记录缺少源码哈希
+    record.source_file_hash = None
+
+    db_session.commit()
+
+    def unexpected_apply(**kwargs):
+        pytest.fail("Missing source hash must reject patch")
+
+    monkeypatch.setattr(
+        "app.services.repair_service.apply_patch",
+        unexpected_apply,
+    )
+
+    with pytest.raises(
+        PatchApplicationError,
+        match="Source file verification failed",
+    ):
+        approve_patch_for_application(
+            db_session,
+            task.id,
+        )
+
+    db_session.refresh(task)
+
+    assert task.status == "awaiting_review"
+
+
+def test_approve_rejects_missing_target_file(
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    """测试目标源码文件不存在时拒绝应用补丁。"""
+
+    from app.services.repair_service import (
+        PatchApplicationError,
+    )
+
+    _, task, _, _ = create_review_ready_task(
+        db_session,
+        tmp_path,
+    )
+
+    # 模拟目标源码文件被删除
+    source_file = tmp_path / "app" / "example.py"
+    source_file.unlink()
+
+    def unexpected_apply(**kwargs):
+        pytest.fail("Missing target file must reject patch")
+
+    monkeypatch.setattr(
+        "app.services.repair_service.apply_patch",
+        unexpected_apply,
+    )
+
+    with pytest.raises(
+        PatchApplicationError,
+        match="Source file verification failed",
+    ):
+        approve_patch_for_application(
+            db_session,
+            task.id,
+        )
+
+    db_session.refresh(task)
+
+    assert task.status == "awaiting_review"
 
 def test_approve_patch_application_failure(
     db_session,
@@ -1599,7 +1784,7 @@ def test_approve_patch_automatic_rollback_failure(
     assert "Patch does not apply cleanly" in updated_record.error_message
 
 
-def test_approve_patch_automatic_rollback_exception(
+def test_approve_patch_automatic_rollback_exception_marks_unknown(
     db_session,
     tmp_path,
     monkeypatch,
@@ -1647,7 +1832,15 @@ def test_approve_patch_automatic_rollback_exception(
 
     assert updated_record.test_status == "failed"
 
-    assert updated_record.rollback_status == "failed"
+    assert updated_record.rollback_status == "unknown"
+
+    assert "outcome is unknown" in (
+        updated_record.rollback_message.lower()
+    )
+
+    assert "simulated rollback error" in (
+        updated_record.rollback_message
+    )
 
     assert updated_record.rollback_message is not None
 
@@ -1659,7 +1852,9 @@ def test_approve_patch_automatic_rollback_exception(
 
     assert "RuntimeError" in updated_record.error_message
 
-    assert "Manual intervention is required" in updated_record.error_message
+    assert "Manual inspection is required" in (
+        updated_record.error_message
+    )
 
 
 def test_approve_patch_automatic_rollback_after_runner_exception(
@@ -1768,6 +1963,7 @@ def test_approve_patch_automatic_rollback_after_runner_exception(
     assert rollback_calls[0]["repository_path"] == str(tmp_path)
 
 
+
 def test_approve_patch_automatic_rollback_restores_real_file(
     db_session,
     tmp_path,
@@ -1777,21 +1973,24 @@ def test_approve_patch_automatic_rollback_restores_real_file(
     import subprocess
 
     # 1. 创建待审核修复任务
+    # 辅助函数已经完成 Git 仓库初始化和初始文件创建
     _, task, _, patch_diff = create_review_ready_task(
         db_session,
         tmp_path,
     )
 
-    # 2. 创建真实目标源码
-    app_dir = tmp_path / "app"
-    app_dir.mkdir()
+    # 2. 获取已经存在的目标源码
+    source_file = tmp_path / "app" / "example.py"
 
-    source_file = app_dir / "example.py"
-    source_file.write_bytes(b'print("old")\n')
+    original_source = source_file.read_bytes()
+
+    assert source_file.read_text(
+        encoding="utf-8"
+    ) == 'print("old")\n'
 
     # 3. 创建一个故意失败的测试
     tests_dir = tmp_path / "tests"
-    tests_dir.mkdir()
+    tests_dir.mkdir(exist_ok=True)
 
     failure_test = tests_dir / "test_failure.py"
 
@@ -1800,32 +1999,15 @@ def test_approve_patch_automatic_rollback_restores_real_file(
         b'    assert False, "intentional failure"\n'
     )
 
-    # 4. 初始化真实 Git 仓库
-    git_commands = [
-        ["git", "init", "-q"],
-        ["git", "config", "core.autocrlf", "false"],
-        ["git", "config", "user.name", "CodeFix Test"],
-        ["git", "config", "user.email", "test@example.com"],
-        ["git", "add", "-A"],
-        ["git", "commit", "-m", "initial commit"],
-    ]
-
-    for command in git_commands:
-        subprocess.run(
-            command,
-            cwd=tmp_path,
-            check=True,
-            capture_output=True,
-        )
-
-    # 5. 执行真实修复审批流程
+    # 4. 执行真实修复审批流程
     # 不 Mock apply_patch、run_pytest 和 rollback_patch
+    # 保留辅助函数创建的原始 Git Commit
     updated_task, updated_record = approve_patch_for_application(
         db_session,
         task.id,
     )
 
-    # 6. 检查补丁确实被自动回滚
+    # 5. 检查补丁确实被自动回滚
     assert updated_task.status == "failed"
     assert updated_record.test_status == "failed"
 
@@ -1837,7 +2019,8 @@ def test_approve_patch_automatic_rollback_restores_real_file(
         updated_record.rollback_message
     )
 
-    assert source_file.read_bytes() == b'print("old")\n'
+    # 6. 检查源码已经恢复
+    assert source_file.read_bytes() == original_source
 
     # 7. 检查测试失败日志
     assert "intentional failure" in updated_record.test_output

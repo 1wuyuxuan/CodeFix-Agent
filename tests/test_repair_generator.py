@@ -3,6 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import hashlib
 
 from app.services import repair_generator
 from app.services.repair_generator import (
@@ -169,8 +170,9 @@ def test_resolve_target_file_missing_file(tmp_path):
 # 2. 源码读取测试
 # ==============================
 
+
 def test_read_source_excerpt_includes_line_numbers(tmp_path):
-    """测试源码片段包含原始行号。"""
+    """测试源码片段包含原始行号，并正确计算哈希。"""
 
     file = tmp_path / "sample.py"
 
@@ -179,7 +181,7 @@ def test_read_source_excerpt_includes_line_numbers(tmp_path):
         encoding="utf-8",
     )
 
-    result = _read_source_excerpt(
+    result, source_file_hash = _read_source_excerpt(
         file,
         target_line=2,
     )
@@ -187,6 +189,12 @@ def test_read_source_excerpt_includes_line_numbers(tmp_path):
     assert "1 | line1" in result
     assert "2 | line2" in result
     assert "3 | line3" in result
+
+    expected_hash = hashlib.sha256(
+        file.read_bytes()
+    ).hexdigest()
+
+    assert source_file_hash == expected_hash
 
 
 def test_read_source_excerpt_respects_max_lines(tmp_path):
@@ -199,7 +207,7 @@ def test_read_source_excerpt_respects_max_lines(tmp_path):
         encoding="utf-8",
     )
 
-    result = _read_source_excerpt(
+    result, source_file_hash = _read_source_excerpt(
         file,
         target_line=5,
         max_source_lines=3,
@@ -207,6 +215,39 @@ def test_read_source_excerpt_respects_max_lines(tmp_path):
 
     assert len(result.splitlines()) == 3
     assert "5 | line5" in result
+
+    assert len(source_file_hash) == 64
+
+
+
+def test_read_source_excerpt_hash_changes_when_source_changes(
+    tmp_path,
+):
+    """测试源码内容变化后 SHA-256 哈希随之变化。"""
+
+    file = tmp_path / "sample.py"
+
+    file.write_text(
+        "def calculate():\n    return 1\n",
+        encoding="utf-8",
+    )
+
+    _, first_hash = _read_source_excerpt(
+        file,
+        target_line=2,
+    )
+
+    file.write_text(
+        "def calculate():\n    return 2\n",
+        encoding="utf-8",
+    )
+
+    _, second_hash = _read_source_excerpt(
+        file,
+        target_line=2,
+    )
+
+    assert first_hash != second_hash
 
 
 def test_read_source_excerpt_invalid_limits(tmp_path):
@@ -447,6 +488,12 @@ def test_generate_patch_success(tmp_path):
 
     assert len(client.calls) == 1
     assert client.closed is False
+
+    expected_hash = hashlib.sha256(
+        file.read_bytes()
+    ).hexdigest()
+
+    assert result.source_file_hash == expected_hash
 
 
 def test_generate_patch_preserves_original_error_when_close_fails(

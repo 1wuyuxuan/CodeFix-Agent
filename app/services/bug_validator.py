@@ -32,6 +32,7 @@ def _resolve_repository_file(
     return file_path
 
 
+
 def _match_evidence(
     lines: list[str],
     evidence: str,
@@ -41,6 +42,9 @@ def _match_evidence(
     """检查代码证据是否出现在报告行号附近。"""
 
     if not evidence or not evidence.strip():
+        return False
+
+    if line < 1 or line > len(lines):
         return False
 
     # 同时兼容真实换行符和模型输出的转义换行符
@@ -58,6 +62,11 @@ def _match_evidence(
             normalized_evidence
         )
 
+    # 获取报告行号对应的真实源码
+    target_source_line = _normalize_code_line(
+        lines[line - 1]
+    )
+
     # 只检查报告行号附近的代码
     start = max(0, line - 1 - radius)
     end = min(len(lines), line + radius)
@@ -67,7 +76,7 @@ def _match_evidence(
         for item in lines[start:end]
     ]
 
-    # 依次尝试不同格式的证据
+    # 依次检查模型提供的证据
     for candidate in evidence_candidates:
 
         evidence_lines = [
@@ -79,7 +88,15 @@ def _match_evidence(
         if not evidence_lines:
             continue
 
-        # 单行证据允许匹配源码中的部分内容
+        # 1. 优先检查报告行号对应的源码
+        # 允许证据中同时包含解释文字和其他测试代码
+        if target_source_line and any(
+            target_source_line in evidence_line
+            for evidence_line in evidence_lines
+        ):
+            return True
+
+        # 2. 单行证据匹配
         if len(evidence_lines) == 1:
 
             if any(
@@ -90,7 +107,7 @@ def _match_evidence(
 
             continue
 
-        # 多行证据要求连续匹配
+        # 3. 多行源码证据连续匹配
         for index in range(
             len(source_lines) - len(evidence_lines) + 1
         ):

@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -226,3 +228,204 @@ def test_http_approve_patch_application_error(
     assert response.json()["detail"] == (
         "Patch cannot be applied cleanly"
     )
+
+
+def test_http_read_repair_records_returns_unknown_rollback_status(
+    client,
+    monkeypatch,
+):
+    """测试查询修复历史时能够正确返回未知回滚状态。"""
+
+    record = SimpleNamespace(
+        id=9,
+        repair_task_id=1,
+        attempt_number=1,
+        llm_provider=None,
+        model_name="deepseek-flash",
+        diagnosis="Bug diagnosis completed",
+        root_cause="Simulated rollback exception",
+        patch_diff="diff --git a/example.py b/example.py",
+        test_command="python -m pytest -q",
+        test_output="1 failed",
+        test_status="failed",
+        rollback_status="unknown",
+        rollback_message=(
+            "Automatic rollback raised an unexpected exception. "
+            "The rollback outcome is unknown."
+        ),
+        error_message=(
+            "Manual inspection is required."
+        ),
+        created_at=datetime(
+            2026, 11, 25, 11, 0,
+            tzinfo=timezone.utc,
+        ),
+    )
+
+    captured = {}
+
+    def fake_list_records(db, repair_task_id):
+        captured["db"] = db
+        captured["repair_task_id"] = repair_task_id
+
+        return [record]
+
+    monkeypatch.setattr(
+        repair_tasks_route,
+        "list_repair_records",
+        fake_list_records,
+    )
+
+    response = client.get(
+        "/api/v1/repair-tasks/1/records"
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert len(data) == 1
+
+    assert data[0]["id"] == 9
+    assert data[0]["repair_task_id"] == 1
+
+    assert data[0]["test_status"] == "failed"
+    assert data[0]["rollback_status"] == "unknown"
+
+    assert "outcome is unknown" in (
+        data[0]["rollback_message"].lower()
+    )
+
+    assert "Manual inspection is required" in (
+        data[0]["error_message"]
+    )
+
+    assert captured["db"] is None
+    assert captured["repair_task_id"] == 1
+
+
+def test_http_read_repair_records_returns_404_for_missing_task(
+    client,
+    monkeypatch,
+):
+    """测试查询不存在的修复任务时返回 HTTP 404。"""
+
+    def fake_list_records(db, repair_task_id):
+        raise repair_tasks_route.RepairTaskNotFoundError(
+            f"Repair task {repair_task_id} not found"
+        )
+
+    monkeypatch.setattr(
+        repair_tasks_route,
+        "list_repair_records",
+        fake_list_records,
+    )
+
+    response = client.get(
+        "/api/v1/repair-tasks/999/records"
+    )
+
+    assert response.status_code == 404
+
+    assert response.json()["detail"] == (
+        "Repair task 999 not found"
+    )
+
+
+def test_http_approve_patch_success(
+    client,
+    monkeypatch,
+):
+    """测试正常批准补丁后返回完整修复结果。"""
+
+    now = datetime(
+        2026, 11, 25, 12, 0,
+        tzinfo=timezone.utc,
+    )
+
+    # 模拟正常完成的修复任务
+    task = SimpleNamespace(
+        id=1,
+        repository_id=1,
+        title="Fix calculation error",
+        description="Fix the add function",
+        status="completed",
+        priority="medium",
+        branch_name="main",
+        base_commit="test-commit",
+        attempt_count=1,
+        error_message=None,
+        created_at=now,
+        updated_at=now,
+        started_at=now,
+        completed_at=now,
+    )
+
+    # 模拟本轮修复记录
+    record = SimpleNamespace(
+        id=1,
+        repair_task_id=1,
+        attempt_number=1,
+        llm_provider="deepseek",
+        model_name="deepseek-flash",
+        diagnosis="发现计算逻辑错误",
+        root_cause="加法函数错误使用减法",
+        patch_diff="mock patch diff",
+        test_command="python -m pytest -q",
+        test_output="377 passed",
+        test_status="passed",
+        rollback_status="not_attempted",
+        rollback_message=None,
+        error_message=None,
+        created_at=now,
+    )
+
+    captured = {}
+
+    def fake_approve(db, repair_task_id):
+        captured["repair_task_id"] = repair_task_id
+
+        return task, record
+
+    monkeypatch.setattr(
+        repair_tasks_route,
+        "approve_patch_for_application",
+        fake_approve,
+    )
+
+    # 调用人工批准接口
+    response = client.post(
+        "/api/v1/repair-tasks/1/approve"
+    )
+
+    # 验证 HTTP 状态码
+    assert response.status_code == 200
+
+    data = response.json()
+
+    # 验证任务信息
+    assert data["task"]["id"] == 1
+    assert data["task"]["status"] == "completed"
+
+    # 验证修复记录
+    assert data["record"]["id"] == 1
+    assert data["record"]["attempt_number"] == 1
+
+    # 验证补丁信息
+    assert data["record"]["patch_diff"] == "mock patch diff"
+
+    # 验证测试结果
+    assert data["record"]["test_status"] == "passed"
+    assert data["record"]["test_command"] == (
+        "python -m pytest -q"
+    )
+    assert data["record"]["test_output"] == "377 passed"
+
+    # 验证回滚信息
+    assert data["record"]["rollback_status"] == (
+        "not_attempted"
+    )
+    assert data["record"]["rollback_message"] is None
+
+    # 验证接口正确传递任务 ID
+    assert captured["repair_task_id"] == 1
