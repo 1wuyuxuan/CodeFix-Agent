@@ -181,7 +181,7 @@ def test_read_source_excerpt_includes_line_numbers(tmp_path):
         encoding="utf-8",
     )
 
-    result, source_file_hash = _read_source_excerpt(
+    result, source_file_hash, has_utf8_bom = _read_source_excerpt(
         file,
         target_line=2,
     )
@@ -189,6 +189,7 @@ def test_read_source_excerpt_includes_line_numbers(tmp_path):
     assert "1 | line1" in result
     assert "2 | line2" in result
     assert "3 | line3" in result
+    assert has_utf8_bom is False
 
     expected_hash = hashlib.sha256(
         file.read_bytes()
@@ -207,7 +208,7 @@ def test_read_source_excerpt_respects_max_lines(tmp_path):
         encoding="utf-8",
     )
 
-    result, source_file_hash = _read_source_excerpt(
+    result, source_file_hash, has_utf8_bom = _read_source_excerpt(
         file,
         target_line=5,
         max_source_lines=3,
@@ -217,6 +218,7 @@ def test_read_source_excerpt_respects_max_lines(tmp_path):
     assert "5 | line5" in result
 
     assert len(source_file_hash) == 64
+    assert has_utf8_bom is False
 
 
 
@@ -232,22 +234,23 @@ def test_read_source_excerpt_hash_changes_when_source_changes(
         encoding="utf-8",
     )
 
-    _, first_hash = _read_source_excerpt(
+    _, first_hash, first_bom = _read_source_excerpt(
         file,
         target_line=2,
     )
-
     file.write_text(
         "def calculate():\n    return 2\n",
         encoding="utf-8",
     )
 
-    _, second_hash = _read_source_excerpt(
+    _, second_hash, second_bom = _read_source_excerpt(
         file,
         target_line=2,
     )
 
     assert first_hash != second_hash
+    assert first_bom is False
+    assert second_bom is False
 
 
 def test_read_source_excerpt_invalid_limits(tmp_path):
@@ -311,6 +314,56 @@ def test_build_repair_prompt_contains_security_rules():
     # 原始诊断信息仍然应该放在用户 Prompt 中
     assert finding["description"] in user_prompt
     assert finding["suggested_fix"] in user_prompt
+
+
+
+def test_read_source_excerpt_detects_utf8_bom(tmp_path):
+    """测试读取源码时能够正确识别 UTF-8 BOM。"""
+
+    file = tmp_path / "sample.py"
+
+    file.write_bytes(
+        b"\xef\xbb\xbf"
+        b"def add(a, b):\r\n"
+        b"    return a + b\r\n"
+    )
+
+    excerpt, source_hash, has_utf8_bom = _read_source_excerpt(
+        file,
+        target_line=1,
+    )
+
+    assert has_utf8_bom is True
+    assert "def add(a, b):" in excerpt
+    assert "\ufeff" not in excerpt
+
+    assert source_hash == hashlib.sha256(
+        file.read_bytes()
+    ).hexdigest()
+
+
+def test_read_source_excerpt_without_utf8_bom(tmp_path):
+    """测试普通 UTF-8 文件不会被误判为包含 BOM。"""
+
+    file = tmp_path / "sample.py"
+
+    file.write_text(
+        "def add(a, b):\n"
+        "    return a + b\n",
+        encoding="utf-8",
+    )
+
+    excerpt, source_hash, has_utf8_bom = _read_source_excerpt(
+        file,
+        target_line=1,
+    )
+
+    assert has_utf8_bom is False
+    assert "def add(a, b):" in excerpt
+
+    assert source_hash == hashlib.sha256(
+        file.read_bytes()
+    ).hexdigest()
 
 
 # ==============================

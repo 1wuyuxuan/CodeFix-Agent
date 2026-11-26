@@ -84,19 +84,23 @@ def _read_source_excerpt(
     target_line: int | None,
     max_source_lines: int = 120,
     max_source_chars: int = 12000,
-) -> tuple[str, str]:
+) -> tuple[str, str, bool]:
     """读取 Bug 附近的源码，并计算原始文件 SHA-256。"""
 
     if max_source_lines < 1 or max_source_chars < 1:
         raise ValueError("Source limits must be positive")
 
-    # 只读取一次原始文件，确保哈希与源码内容一致
+    # 只读取一次原始文件，确保哈希、BOM 状态与源码内容一致
     raw_content = file_path.read_bytes()
 
     source_file_hash = hashlib.sha256(
         raw_content
     ).hexdigest()
 
+    # 检查原始文件是否包含 UTF-8 BOM
+    has_utf8_bom = raw_content.startswith(b"\xef\xbb\xbf")
+
+    # 使用 utf-8-sig 解码，避免 BOM 影响源码分析
     content = raw_content.decode(
         "utf-8-sig",
         errors="replace",
@@ -141,7 +145,7 @@ def _read_source_excerpt(
             + "\n...[source excerpt truncated]"
         )
 
-    return excerpt, source_file_hash
+    return excerpt, source_file_hash, has_utf8_bom
 
 
 
@@ -241,6 +245,7 @@ NO_SAFE_PATCH
 def _normalize_and_validate_patch(
     content: str,
     relative_path: str,
+    preserve_utf8_bom: bool = False,
 ) -> str:
     """提取并检查模型生成的 Unified Diff。"""
 
@@ -364,6 +369,65 @@ def _normalize_and_validate_patch(
             "Patch does not contain a valid hunk"
         )
 
+    # 恢复 UTF-8 BOM，确保补丁与原始源码匹配
+    if preserve_utf8_bom:
+        import re
+
+        for index in range(hunk_index, len(lines)):
+
+            line = lines[index]
+
+            if not line.startswith("@@ "):
+                continue
+
+            match = re.match(
+                r"@@ -(\d+)(?:,\d+)? "
+                r"\+(\d+)(?:,\d+)? @@",
+                line,
+            )
+
+            if not match:
+                raise PatchGenerationError(
+                    "Invalid Unified Diff hunk header"
+                )
+
+            old_line = int(match.group(1))
+            new_line = int(match.group(2))
+
+            for patch_index in range(
+                index + 1,
+                len(lines),
+            ):
+                patch_line = lines[patch_index]
+
+                if patch_line.startswith("@@ "):
+                    break
+
+                if not patch_line or patch_line[0] not in " +-":
+                    continue
+
+                prefix = patch_line[0]
+
+                if prefix in (" ", "-") and old_line == 1:
+                    if not patch_line[1:].startswith("\ufeff"):
+                        patch_line = (
+                            prefix + "\ufeff" + patch_line[1:]
+                        )
+
+                if prefix in (" ", "+") and new_line == 1:
+                    if not patch_line[1:].startswith("\ufeff"):
+                        patch_line = (
+                            prefix + "\ufeff" + patch_line[1:]
+                        )
+
+                lines[patch_index] = patch_line
+
+                if prefix in (" ", "-"):
+                    old_line += 1
+
+                if prefix in (" ", "+"):
+                    new_line += 1
+
     header_lines = lines[:hunk_index]
 
     old_headers = [
@@ -433,11 +497,13 @@ def generate_patch(
         relative_path,
     )
 
-    source_excerpt, source_file_hash = _read_source_excerpt(
-        target_file,
-        finding.get("line"),
-        max_source_lines=max_source_lines,
-        max_source_chars=max_source_chars,
+    source_excerpt, source_file_hash, has_utf8_bom = (
+        _read_source_excerpt(
+            target_file,
+            finding.get("line"),
+            max_source_lines=max_source_lines,
+            max_source_chars=max_source_chars,
+        )
     )
 
     system_prompt, user_prompt = _build_repair_prompt(
@@ -486,6 +552,7 @@ def generate_patch(
     patch_diff = _normalize_and_validate_patch(
         response.content,
         normalized_path,
+        preserve_utf8_bom=has_utf8_bom,
     )
 
     return PatchGenerationResult(

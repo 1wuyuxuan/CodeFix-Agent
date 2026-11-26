@@ -1213,6 +1213,8 @@ def test_approve_patch_for_application_success(
     assert calls["relative_path"] == "app/example.py"
     assert calls["patch_diff"] == patch_diff
     assert calls["test_repository_path"] == str(tmp_path)
+    assert updated_record.rollback_status == "not_attempted"
+    assert updated_record.rollback_message is None
 
 def test_approve_rejects_modified_source_file(
     db_session,
@@ -1856,6 +1858,75 @@ def test_approve_patch_automatic_rollback_exception_marks_unknown(
         updated_record.error_message
     )
 
+def test_approve_patch_automatic_rollback_timeout_unknown(
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    """测试回滚结果未知时正确记录状态。"""
+
+    _, task, record, _ = create_review_ready_task(
+        db_session,
+        tmp_path,
+    )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.apply_patch",
+        lambda **kwargs: SimpleNamespace(
+            applied=True,
+            message="Patch applied successfully",
+        ),
+    )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.run_pytest",
+        lambda repository_path: SimpleNamespace(
+            passed=False,
+            command="python -m pytest -q",
+            output="1 failed",
+            return_code=1,
+            timed_out=False,
+        ),
+    )
+
+    monkeypatch.setattr(
+        "app.services.repair_service.rollback_patch",
+        lambda **kwargs: SimpleNamespace(
+            applied=False,
+            outcome_unknown=True,
+            message="Rollback timed out",
+            stderr=None,
+        ),
+    )
+
+    updated_task, updated_record = (
+        approve_patch_for_application(
+            db_session,
+            task.id,
+        )
+    )
+
+    assert updated_task.status == "failed"
+
+    assert updated_record.test_status == "failed"
+
+    assert updated_record.rollback_status == "unknown"
+
+    assert "outcome is unknown" in (
+        updated_record.rollback_message.lower()
+    )
+
+    assert "manual inspection" in (
+        updated_record.rollback_message.lower()
+    )
+
+    assert "Rollback timed out" in (
+        updated_record.test_output
+    )
+
+    assert "Manual inspection is required" in (
+        updated_record.error_message
+    )
 
 def test_approve_patch_automatic_rollback_after_runner_exception(
     db_session,

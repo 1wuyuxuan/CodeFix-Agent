@@ -879,8 +879,15 @@ def approve_patch_for_application(
                     "Automatic rollback outcome is unknown. "
                     "The repository may contain partially "
                     "or fully applied changes. "
+                    f"Reason: {rollback_result.message}. "
                     "Manual inspection is required."
                 )
+
+                if rollback_result.stderr:
+                    rollback_message += (
+                        f" Details: {rollback_result.stderr}"
+                    )
+
 
             elif rollback_result.applied:
 
