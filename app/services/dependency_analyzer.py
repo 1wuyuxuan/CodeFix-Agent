@@ -180,6 +180,7 @@ CALL_RETURN_TYPES = {
     ("Path", "read_bytes"): "bytes",
     # SQLAlchemy Session
     ("Session", "scalars"): "ScalarResult",
+    ("ScalarResult", "all"): "list",
 
 # OpenAI SDK
 ("OpenAICompletions", "create"): "ChatCompletion",
@@ -233,6 +234,33 @@ KNOWN_EXTERNAL_METHODS = {
     },
 }
 
+
+# 补充 SQLAlchemy ScalarResult 方法
+KNOWN_EXTERNAL_METHODS.setdefault(
+    "ScalarResult", set()
+).update({
+    "all",
+    "first",
+})
+
+# 补充 Python logging.Logger 方法
+KNOWN_EXTERNAL_METHODS.setdefault(
+    "Logger", set()
+).update({
+    "debug",
+    "info",
+    "warning",
+    "error",
+    "exception",
+    "critical",
+    "log",
+})
+
+# 识别 logging.getLogger() 的返回类型
+KNOWN_FACTORY_RETURN_TYPES.setdefault(
+    "logging.getLogger",
+    "Logger",
+)
 
 
 
@@ -839,18 +867,27 @@ def _infer_expression_type(
 
         return None
 
+
     if isinstance(node, ast.IfExp):
         body_type = _infer_expression_type(
-            node.body, variable_types, function_return_types,
-            class_field_types
+            node.body,
+            variable_types,
+            function_return_types,
+            class_field_types,
         )
+
         else_type = _infer_expression_type(
-            node.orelse, variable_types, function_return_types,
-            class_field_types
+            node.orelse,
+            variable_types,
+            function_return_types,
+            class_field_types,
         )
+
         if body_type == else_type:
             return body_type
-        return body_type or else_type
+
+        return None
+
 
     if isinstance(node, ast.Await):
         return _infer_expression_type(
@@ -881,6 +918,44 @@ def _infer_iterable_item_type(
     function_return_item_types = function_return_item_types or {}
     class_field_types = class_field_types or {}
     class_field_item_types = class_field_item_types or {}
+
+
+    # 推断列表、集合和生成器推导式的结果元素类型
+    if isinstance(
+        node,
+        (ast.ListComp, ast.SetComp, ast.GeneratorExp),
+    ):
+        local_types = dict(variable_types)
+
+        for generator in node.generators:
+            item_type = _infer_iterable_item_type(
+                generator.iter,
+                local_types,
+                function_return_types,
+                function_return_item_types,
+                class_field_types,
+                class_field_item_types,
+            )
+
+            if isinstance(generator.target, ast.Name):
+                target_name = generator.target.id
+
+                local_types.pop(target_name, None)
+                local_types.pop(
+                    f"{target_name}[]",
+                    None,
+                )
+
+                if item_type:
+                    local_types[target_name] = item_type
+
+        return _infer_expression_type(
+            node.elt,
+            local_types,
+            function_return_types,
+            class_field_types,
+        )
+
 
     if isinstance(node, ast.Call):
         if isinstance(node.func, ast.Attribute):
@@ -951,11 +1026,31 @@ def _infer_iterable_item_type(
             ):
                 return "tuple"
 
+
         elif isinstance(node.func, ast.Name):
             function_name = node.func.id
-            item_type = function_return_item_types.get(function_name)
+
+            # sorted 和 reversed 不改变原可迭代对象的元素类型
+            if (
+                function_name in {"sorted", "reversed"}
+                and node.args
+            ):
+                return _infer_iterable_item_type(
+                    node.args[0],
+                    variable_types,
+                    function_return_types,
+                    function_return_item_types,
+                    class_field_types,
+                    class_field_item_types,
+                )
+
+            item_type = function_return_item_types.get(
+                function_name
+            )
+
             if item_type:
                 return item_type
+
 
     # 类字段中的容器元素类型，例如 diagnosis.findings: list[Finding]。
     if isinstance(node, ast.Attribute):
@@ -3595,6 +3690,7 @@ def _empty_import_info() -> dict:
     }
 
 
+
 class _ImportCollector(ast.NodeVisitor):
     """收集当前作用域内的 import 语句。"""
 
@@ -3608,55 +3704,71 @@ class _ImportCollector(ast.NodeVisitor):
         self.info = _empty_import_info()
 
     def visit_Import(self, node: ast.Import):
-        for alias in node.names:
+        """处理普通 import 语句。"""
 
-            if alias.asname:
-                self.info["module_aliases"][alias.asname] = (
-                    alias.name
-                )
-            else:
-                self.info["imported_module_paths"].add(
-                    alias.name
-                )
-
-                root_name = alias.name.split(".")[0]
-
-                self.info["module_aliases"][root_name] = (
-                    root_name
-                )
-
-    def visit_ImportFrom(self, node: ast.ImportFrom):
-
-        base_module = resolve_import_base(
+        _apply_import_statement(
+            self.info,
             node,
             self.relative_path,
+            self.root,
         )
 
-        for alias in node.names:
+    def visit_ImportFrom(self, node: ast.ImportFrom):
+        """处理 from ... import ... 语句。"""
 
-            if alias.name == "*":
-                continue
+        _apply_import_statement(
+            self.info,
+            node,
+            self.relative_path,
+            self.root,
+        )
 
-            local_name = alias.asname or alias.name
+    def visit_If(self, node: ast.If):
+        """分别分析 if 和 else 分支，并合并导入状态。"""
 
-            target_module = (
-                f"{base_module}.{alias.name}"
-                if base_module
-                else alias.name
-            )
+        # 1. 分析条件表达式
+        self.visit(node.test)
 
-            if module_file(self.root, target_module):
+        # 2. 保存进入分支前的导入状态
+        original_state = _copy_import_info(
+            self.info
+        )
 
-                self.info["module_aliases"][local_name] = (
-                    target_module
-                )
+        # 3. 分析 if 分支
+        self.info = _copy_import_info(
+            original_state
+        )
 
-            else:
+        for statement in node.body:
+            self.visit(statement)
 
-                self.info["symbol_aliases"][local_name] = (
-                    base_module,
-                    alias.name,
-                )
+        body_state = _copy_import_info(
+            self.info
+        )
+
+        # 4. 恢复原始状态，分析 else 分支
+        self.info = _copy_import_info(
+            original_state
+        )
+
+        for statement in node.orelse:
+            self.visit(statement)
+
+        else_state = _copy_import_info(
+            self.info
+        )
+
+        # 5. 没有 else 时，需要考虑 if 条件不成立的情况
+        if not node.orelse:
+            else_state = original_state
+
+        # 6. 合并两条分支的导入信息
+        self.info = _merge_import_info_states(
+            [
+                body_state,
+                else_state,
+            ]
+        )
 
     # 不进入嵌套函数和类，避免混淆不同作用域的导入
     def visit_FunctionDef(self, node):

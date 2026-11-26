@@ -1068,6 +1068,125 @@ def analyze(evidence: str):
     assert call["receiver_type"] == "str"
     assert call["resolution_method"] == "builtin_method"
 
+def test_comprehension_result_item_types_are_inferred(tmp_path):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(paths: list[Path]):
+    list_items = [path for path in paths]
+    set_items = {path for path in paths}
+    generator_items = (path for path in paths)
+
+    list_items[0].read_text()
+
+    for path in set_items:
+        path.read_text()
+
+    for path in generator_items:
+        path.read_text()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    calls = [
+        item for item in result["call_sites"]
+        if item["target_name"] == "read_text"
+    ]
+
+    assert len(calls) == 3
+
+    assert all(
+        item["receiver_type"] == "Path"
+        for item in calls
+    )
+
+    assert all(
+        item["resolution_method"] == "external_instance_method"
+        for item in calls
+    )
+
+def test_sqlalchemy_scalar_result_methods_are_classified(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from sqlalchemy.orm import Session
+
+def analyze(session: Session, statement):
+    result = session.scalars(statement)
+
+    rows = result.all()
+    rows.append("item")
+
+    result.first()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    calls = {
+        item["call_name"]: item
+        for item in result["call_sites"]
+    }
+
+    assert calls["result.all"]["receiver_type"] == "ScalarResult"
+
+    assert calls["result.first"]["receiver_type"] == "ScalarResult"
+
+    assert calls["rows.append"]["receiver_type"] == "list"
+
+    assert calls["rows.append"]["resolution_method"] == (
+        "builtin_method"
+    )
+
+def test_if_expression_with_different_types_is_unknown(
+    tmp_path,
+):
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+from pathlib import Path
+
+def analyze(flag):
+    mixed = Path("test.txt") if flag else "hello"
+
+    same = (
+        Path("one.txt")
+        if flag
+        else Path("two.txt")
+    )
+
+    mixed.read_text()
+    same.read_text()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    calls = {
+        item["call_name"]: item
+        for item in result["call_sites"]
+        if item["target_name"] == "read_text"
+    }
+
+    assert calls["mixed.read_text"]["receiver_type"] is None
+
+    assert calls["mixed.read_text"]["resolution_method"] == (
+        "unresolved_attribute_call"
+    )
+
+    assert calls["same.read_text"]["receiver_type"] == "Path"
+
+    assert calls["same.read_text"]["resolution_method"] == (
+        "external_instance_method"
+    )
 
 def test_list_concatenation_item_type_is_inferred(tmp_path):
     write_file(
@@ -2833,3 +2952,116 @@ def test_example(monkeypatch):
     )
 
     assert call["resolution_method"] == "external_instance_method"
+
+
+def test_module_level_conditional_imports_are_merged_for_functions(
+    tmp_path,
+):
+    write_file(tmp_path, "pkg/__init__.py", "")
+
+    write_file(
+        tmp_path,
+        "pkg/one.py",
+        "def run():\n    return 1\n",
+    )
+
+    write_file(
+        tmp_path,
+        "pkg/two.py",
+        "def run():\n    return 2\n",
+    )
+
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+if flag:
+    import pkg.one as helper
+else:
+    import pkg.two as helper
+
+def main():
+    helper.run()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "helper.run"
+    )
+
+    candidate_files = {
+        item["file"]
+        for item in call["candidate_targets"]
+    }
+
+    assert candidate_files == {
+        "pkg/one.py",
+        "pkg/two.py",
+    }
+
+    assert call["resolution_method"] == (
+        "conditional_imported_module"
+    )
+
+
+def test_outer_conditional_imports_are_inherited_by_nested_function(
+    tmp_path,
+):
+    write_file(tmp_path, "pkg/__init__.py", "")
+
+    write_file(
+        tmp_path,
+        "pkg/one.py",
+        "def run():\n    return 1\n",
+    )
+
+    write_file(
+        tmp_path,
+        "pkg/two.py",
+        "def run():\n    return 2\n",
+    )
+
+    write_file(
+        tmp_path,
+        "main.py",
+        """
+def outer(flag):
+    if flag:
+        import pkg.one as helper
+    else:
+        import pkg.two as helper
+
+    def inner():
+        helper.run()
+
+    inner()
+""",
+    )
+
+    result = analyze_repository_dependencies(tmp_path)
+
+    call = next(
+        item
+        for item in result["call_sites"]
+        if item["call_name"] == "helper.run"
+    )
+
+    candidate_files = {
+        item["file"]
+        for item in call["candidate_targets"]
+    }
+
+    assert call["caller_qualified_name"] == "outer.inner"
+
+    assert candidate_files == {
+        "pkg/one.py",
+        "pkg/two.py",
+    }
+
+    assert call["resolution_method"] == (
+        "conditional_imported_module"
+    )
