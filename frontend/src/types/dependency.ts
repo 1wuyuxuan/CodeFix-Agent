@@ -1,3 +1,12 @@
+/**
+ * 代码仓库信息
+ */
+export interface Repository {
+  id: number
+  name: string
+  local_path?: string | null
+  status?: string
+}
 
 /**
  * CodeFix Agent 依赖关系图数据类型
