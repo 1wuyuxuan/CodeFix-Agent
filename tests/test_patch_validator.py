@@ -379,3 +379,47 @@ def test_validate_reverse_patch_rejects_unapplied_patch(
     assert result.message == (
         "Patch cannot be reversed cleanly"
     )
+
+
+BOM_CRLF_PATCH = (
+    "diff --git a/sample.py b/sample.py\n"
+    "index 09c5ea7..84b81dc 100644\n"
+    "--- a/sample.py\n"
+    "+++ b/sample.py\n"
+    "@@ -1,2 +1,2 @@\n"
+    " \ufeffdef add(a, b):\n"
+    "-    return a * b\n"
+    "+    return a + b\n"
+)
+
+
+def test_validate_patch_supports_bom_crlf_without_final_newline(
+    tmp_path,
+):
+    """测试 BOM、CRLF、无末尾换行符的文件能够通过补丁验证。"""
+
+    original_content = (
+        b"\xef\xbb\xbfdef add(a, b):\r\n"
+        b"    return a * b"
+    )
+
+    root = create_git_repo(
+        tmp_path,
+        {
+            "sample.py": original_content,
+        },
+    )
+
+    source = root / "sample.py"
+
+    result = validate_patch(
+        root,
+        "sample.py",
+        BOM_CRLF_PATCH,
+    )
+
+    assert result.valid is True
+    assert result.target_file == "sample.py"
+
+    # 验证过程不能修改原始文件
+    assert source.read_bytes() == original_content

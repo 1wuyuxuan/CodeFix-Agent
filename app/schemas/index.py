@@ -1,5 +1,12 @@
+from pydantic import BaseModel, Field
 
-from pydantic import BaseModel
+
+class ParseErrorDetail(BaseModel):
+    """Python 文件解析错误详情。"""
+
+    file: str
+    error_type: str
+    error: str
 
 
 class IndexResult(BaseModel):
@@ -19,3 +26,7 @@ class IndexResult(BaseModel):
     python_parse_success_count: int
     python_parse_error_count: int
     python_parse_skipped_count: int
+
+    parse_errors: list[ParseErrorDetail] = Field(
+        default_factory=list
+    )

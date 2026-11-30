@@ -361,3 +361,83 @@ def test_retrieve_problem_context_with_real_ast_analyzer(
 
     assert "handle_login" in related_names
     assert "validate_token" in related_names
+
+def test_score_indexed_file_does_not_match_identifier_substrings():
+    """短标识符不应匹配其他标识符中的相同字符。"""
+
+    record = make_indexed_file(
+        relative_path="app/address.py",
+        symbols=[
+            {"name": "address"}
+        ],
+    )
+
+    source = (
+        "def address():\n"
+        "    return True\n"
+    )
+
+    score, matched_terms = (
+        problem_retriever._score_indexed_file(
+            record,
+            source,
+            ["add"],
+        )
+    )
+
+    assert score == 0
+    assert matched_terms == []
+
+def test_contains_search_term_matches_snake_case_component():
+    """短标识符应能匹配蛇形命名中的独立片段。"""
+
+    assert problem_retriever._contains_search_term(
+        "test_add_returns_sum",
+        "add",
+    )
+
+
+def test_contains_search_term_rejects_identifier_substring():
+    """短标识符不应匹配其他标识符的内部字符。"""
+
+    assert not problem_retriever._contains_search_term(
+        "address",
+        "add",
+    )
+
+def test_extract_search_terms_preserves_file_path():
+    """明确指定的文件路径应完整保留。"""
+
+    terms = problem_retriever._extract_search_terms(
+        "修复 app/calculator.py 中的 add 函数",
+        keywords=["app/calculator.py"],
+    )
+
+    assert "app/calculator.py" in terms
+
+def test_explicit_file_path_gets_higher_score():
+    """明确指定的源文件应优先于相关测试文件。"""
+
+    target = make_indexed_file(
+        relative_path="app/calculator.py",
+        symbols=[{"name": "add"}],
+    )
+
+    test_file = make_indexed_file(
+        relative_path="tests/test_calculator.py",
+        symbols=[{"name": "test_add_returns_sum"}],
+    )
+
+    target_score, _ = problem_retriever._score_indexed_file(
+        target,
+        "def add(a, b):\n    return a + b",
+        ["app/calculator.py", "add"],
+    )
+
+    test_score, _ = problem_retriever._score_indexed_file(
+        test_file,
+        "def test_add_returns_sum():\n    assert add(2, 3) == 5",
+        ["app/calculator.py", "add"],
+    )
+
+    assert target_score > test_score

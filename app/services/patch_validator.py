@@ -1,4 +1,4 @@
-
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import subprocess
@@ -13,6 +13,14 @@ class PatchValidationResult:
     message: str
     stderr: str | None = None
 
+def _normalize_line_endings(content: bytes) -> bytes:
+    """仅统一换行符，不改变代码内容。"""
+
+    return (
+        content
+        .replace(b"\r\n", b"\n")
+        .replace(b"\r", b"\n")
+    )
 
 def _normalize_relative_path(relative_path: str) -> str:
     """规范化相对路径，并拒绝不安全路径。"""
@@ -119,10 +127,19 @@ def validate_patch(
             message="Patch content cannot be empty",
         )
 
+    # 统一补丁本身的换行符
+    normalized_patch = _normalize_line_endings(
+        patch_diff.encode("utf-8")
+    ).decode("utf-8")
+
     # 3. 执行 Git 检查
 
     # 3. 执行 Git 检查
-    def run_git(args: list[str], input_text=None):
+    def run_git(
+            args: list[str],
+            input_text=None,
+            cwd: Path | None = None,
+    ):
         """执行 Git 命令，避免 Windows 文本模式转换补丁换行符。"""
 
         input_bytes = (
@@ -133,7 +150,7 @@ def validate_patch(
 
         result = subprocess.run(
             ["git", *args],
-            cwd=root,
+            cwd=cwd or root,
             input=input_bytes,
             capture_output=True,
             timeout=timeout_seconds,
@@ -182,7 +199,7 @@ def validate_patch(
         # 4. 解析补丁涉及的文件
         numstat_result = run_git(
             ["apply", "--numstat", "-z"],
-            patch_diff,
+            normalized_patch,
         )
 
         if numstat_result.returncode != 0:
@@ -231,7 +248,7 @@ def validate_patch(
                 message="Patch modifies an unexpected file",
             )
 
-        # 5. 检查补丁能否安全应用或撤销
+        # 5. 在临时目录中检查补丁
         check_args = ["apply"]
 
         if reverse:
@@ -239,27 +256,64 @@ def validate_patch(
 
         check_args.extend([
             "--check",
+            "--ignore-space-change",
+            "--inaccurate-eof",
             "--whitespace=error",
         ])
 
-        check_result = run_git(
-            check_args,
-            patch_diff,
-        )
+        with tempfile.TemporaryDirectory(
+                prefix="codefix-patch-check-"
+        ) as temp_dir:
 
-        if check_result.returncode != 0:
-            message = (
-                "Patch cannot be reversed cleanly"
-                if reverse
-                else "Patch cannot be applied cleanly"
+            temp_root = Path(temp_dir)
+
+            # 在临时目录中重建目标文件路径
+            temp_target = (
+                    temp_root
+                    / Path(*PurePosixPath(normalized_path).parts)
             )
 
-            return PatchValidationResult(
-                valid=False,
-                target_file=normalized_path,
-                message=message,
-                stderr=check_result.stderr.strip(),
+            temp_target.parent.mkdir(
+                parents=True,
+                exist_ok=True,
             )
+
+            try:
+                original_bytes = target_file.read_bytes()
+
+            except OSError as exc:
+                return PatchValidationResult(
+                    valid=False,
+                    target_file=normalized_path,
+                    message="Unable to read target file",
+                    stderr=str(exc),
+                )
+
+            # 只统一临时文件的换行符
+            temp_target.write_bytes(
+                _normalize_line_endings(original_bytes)
+            )
+
+            # 在临时环境中检查补丁
+            check_result = run_git(
+                check_args,
+                normalized_patch,
+                cwd=temp_root,
+            )
+
+            if check_result.returncode != 0:
+                message = (
+                    "Patch cannot be reversed cleanly"
+                    if reverse
+                    else "Patch cannot be applied cleanly"
+                )
+
+                return PatchValidationResult(
+                    valid=False,
+                    target_file=normalized_path,
+                    message=message,
+                    stderr=check_result.stderr.strip(),
+                )
 
         # 6. 验证通过
         message = (

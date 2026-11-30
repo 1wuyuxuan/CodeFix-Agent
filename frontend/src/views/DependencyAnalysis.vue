@@ -99,6 +99,21 @@ async function loadGraph(
     }
   }
 }
+// 手动刷新依赖分析页面
+async function handleRefresh() {
+  // 清空搜索框
+  searchQuery.value = ''
+
+  // 恢复默认模块筛选
+  selectedLayer.value = 'all'
+
+  // 清除选中的节点和连线
+  selectedNode.value = null
+  selectedEdge.value = null
+
+  // 重新加载完整依赖图
+  await loadGraph()
+}
 
 // 监听仓库切换，自动重新加载依赖图
 watch(selectedRepositoryId, (repositoryId) => {
@@ -268,7 +283,7 @@ onMounted(() => {
                 repositoriesLoading ||
                 selectedRepositoryId === null
               "
-              @click="loadGraph()"
+                @click="handleRefresh"
             >
               {{ loading ? 'Loading...' : '↻ Refresh' }}
             </button>

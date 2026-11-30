@@ -6,6 +6,8 @@ from importlib.util import resolve_name
 from pathlib import Path
 
 from dataclasses import dataclass
+from contextvars import ContextVar
+from functools import wraps
 
 EXCLUDED_DIRS = {
     ".git",
@@ -29,24 +31,33 @@ EXCLUDED_DIRS = {
 }
 
 
+
 def get_call_name(node: ast.AST) -> str | None:
-    """提取函数调用名称。"""
+    """提取函数调用名称，使用迭代方式避免递归深度限制。"""
 
-    if isinstance(node, ast.Name):
-        return node.id
+    parts = []
 
-    if isinstance(node, ast.Attribute):
-        prefix = get_call_name(node.value)
+    while True:
+        if isinstance(node, ast.Name):
+            parts.append(node.id)
+            break
 
-        if prefix:
-            return f"{prefix}.{node.attr}"
+        if isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+            continue
 
-        return node.attr
+        if isinstance(node, ast.Call):
+            node = node.func
+            continue
 
-    if isinstance(node, ast.Call):
-        return get_call_name(node.func)
+        if parts:
+            break
 
-    return None
+        return None
+
+    return ".".join(reversed(parts))
+
 
 
 
@@ -65,11 +76,20 @@ def get_root_name(node: ast.AST) -> str | None:
 
     return node.id if isinstance(node, ast.Name) else None
 
+_MAX_ANNOTATION_RECURSION_DEPTH = 100
 
-def _annotation_type_name(node: ast.AST | None) -> str | None:
-    """从常见类型注解中提取类型名称。"""
 
-    if node is None:
+def _annotation_type_name(
+    node: ast.AST | None,
+    *,
+    _depth: int = 0,
+) -> str | None:
+    """从常见类型注解中提取类型名称，并限制递归深度。"""
+
+    if (
+        node is None
+        or _depth >= _MAX_ANNOTATION_RECURSION_DEPTH
+    ):
         return None
 
     if isinstance(node, ast.Name):
@@ -90,30 +110,46 @@ def _annotation_type_name(node: ast.AST | None) -> str | None:
             )
 
             for item in items:
-                item_name = _annotation_type_name(item)
+                item_name = _annotation_type_name(
+                    item,
+                    _depth=_depth + 1,
+                )
+
                 if item_name not in {None, "None", "NoneType"}:
                     return item_name
 
             return None
 
-        base_type = _annotation_type_name(node.value)
+        base_type = _annotation_type_name(
+            node.value,
+            _depth=_depth + 1,
+        )
+
         aliases = {
             "List": "list",
             "Dict": "dict",
             "Set": "set",
             "Tuple": "tuple",
         }
+
         return aliases.get(base_type, base_type)
 
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        left_name = _annotation_type_name(node.left)
+        left_name = _annotation_type_name(
+            node.left,
+            _depth=_depth + 1,
+        )
 
         if left_name not in {None, "None", "NoneType"}:
             return left_name
 
-        return _annotation_type_name(node.right)
+        return _annotation_type_name(
+            node.right,
+            _depth=_depth + 1,
+        )
 
     return None
+
 
 PATH_TYPE_NAMES = {
     "Path",
@@ -269,15 +305,25 @@ KNOWN_ATTRIBUTE_ITEM_TYPES = {
     ("ChatCompletion", "choices"): "ChatCompletionChoice",
 }
 
+
 def _annotation_element_type_name(
     node: ast.AST | None,
+    *,
+    _depth: int = 0,
 ) -> str | None:
-    """提取容器类型注解中的元素类型。"""
+    """提取容器类型注解中的元素类型，并限制递归深度。"""
 
-    if not isinstance(node, ast.Subscript):
+    if (
+        node is None
+        or _depth >= _MAX_ANNOTATION_RECURSION_DEPTH
+        or not isinstance(node, ast.Subscript)
+    ):
         return None
 
-    base_name = _annotation_type_name(node.value)
+    base_name = _annotation_type_name(
+        node.value,
+        _depth=_depth + 1,
+    )
 
     if base_name in {"Optional", "Union", "Annotated"}:
         items = (
@@ -287,7 +333,11 @@ def _annotation_element_type_name(
         )
 
         for item in items:
-            result = _annotation_element_type_name(item)
+            result = _annotation_element_type_name(
+                item,
+                _depth=_depth + 1,
+            )
+
             if result:
                 return result
 
@@ -308,15 +358,20 @@ def _annotation_element_type_name(
 
             item_node = item_node.elts[0]
 
-        return _annotation_type_name(item_node)
+        return _annotation_type_name(
+            item_node,
+            _depth=_depth + 1,
+        )
 
     if base_name in {"dict", "Dict", "Mapping"}:
         if isinstance(node.slice, ast.Tuple) and node.slice.elts:
             return _annotation_type_name(
-                node.slice.elts[0]
+                node.slice.elts[0],
+                _depth=_depth + 1,
             )
 
     return None
+
 
 def _annotation_dict_value_type_name(
     node: ast.AST | None,
@@ -494,6 +549,39 @@ def _infer_subprocess_result_type(
     return "CompletedProcessBytes"
 
 
+# 类型推断最大递归深度
+_MAX_TYPE_INFERENCE_RECURSION_DEPTH = 100
+
+# 使用 ContextVar 保存当前执行上下文的递归深度
+_TYPE_INFERENCE_RECURSION_DEPTH = ContextVar(
+    "type_inference_recursion_depth",
+    default=0,
+)
+
+
+def _guard_type_inference_recursion(function):
+    """统一限制类型推断函数之间的递归深度。"""
+
+    @wraps(function)
+    def wrapper(*args, **kwargs):
+        current_depth = _TYPE_INFERENCE_RECURSION_DEPTH.get()
+
+        if current_depth >= _MAX_TYPE_INFERENCE_RECURSION_DEPTH:
+            return None
+
+        token = _TYPE_INFERENCE_RECURSION_DEPTH.set(
+            current_depth + 1
+        )
+
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _TYPE_INFERENCE_RECURSION_DEPTH.reset(token)
+
+    return wrapper
+
+
+@_guard_type_inference_recursion
 def _infer_expression_type(
     node: ast.AST | None,
     variable_types: dict[str, str] | None = None,
@@ -904,6 +992,7 @@ def _infer_expression_type(
     return None
 
 
+@_guard_type_inference_recursion
 def _infer_iterable_item_type(
     node: ast.AST,
     variable_types: dict[str, str],
@@ -1200,6 +1289,7 @@ def _infer_iterable_item_type(
 
 
 
+@_guard_type_inference_recursion
 def _infer_dict_value_type(
     node: ast.AST | None,
     variable_types: dict[str, str] | None = None,
@@ -1359,6 +1449,7 @@ class _FlowExitState:
     annotated_names: set[str]
     exception_type: str | None = None
 
+@_guard_type_inference_recursion
 def _infer_dict_value_item_type(
     node: ast.AST | None,
     variable_types: dict[str, str] | None = None,

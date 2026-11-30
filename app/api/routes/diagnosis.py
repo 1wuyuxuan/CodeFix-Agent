@@ -7,7 +7,11 @@ from app.crud import repository as repository_crud
 from app.services.diagnosis import diagnose_repository
 from app.services.llm_client import LLMClientError
 
-from app.schemas.diagnosis import ProblemDiagnosisRequest
+from app.schemas.diagnosis import (
+    ProblemDiagnosisRequest,
+    DiagnosisResponse,
+    ProblemDiagnosisResponse,
+)
 
 from app.services.problem_context_service import (
     retrieve_problem_context_with_understanding,
@@ -30,6 +34,7 @@ router = APIRouter(
 @router.post(
     "/{repository_id}/diagnose",
     status_code=status.HTTP_200_OK,
+    response_model=DiagnosisResponse,
 )
 def run_repository_diagnosis(
     repository_id: int,
@@ -68,7 +73,10 @@ def run_repository_diagnosis(
             detail=str(exc),
         ) from exc
 
-    except LLMClientError as exc:
+    except (
+            LLMClientError,
+            DiagnosisParserError,
+    ) as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(exc),
@@ -86,6 +94,7 @@ def run_repository_diagnosis(
 @router.post(
     "/{repository_id}/diagnose/problem",
     status_code=status.HTTP_200_OK,
+    response_model=ProblemDiagnosisResponse,
 )
 def run_problem_driven_diagnosis(
     repository_id: int,

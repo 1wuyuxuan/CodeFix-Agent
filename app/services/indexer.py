@@ -63,6 +63,7 @@ def index_repository(
     python_parse_success_count = 0
     python_parse_error_count = 0
     python_parse_skipped_count = 0
+    parse_errors: list[dict[str, str]] = []
 
     # 4. 逐个判断文件是否发生变化
     for file_info in scanned_files:
@@ -109,9 +110,21 @@ def index_repository(
             imports = parse_result["imports"]
 
             if parse_result["parse_error"] is None:
+
                 python_parse_success_count += 1
+
             else:
+
                 python_parse_error_count += 1
+
+                parse_errors.append({
+                    "file": relative_path,
+                    "error_type": (
+                        parse_result.get("parse_error_type")
+                        or "UnknownError"
+                    ),
+                    "error": parse_result["parse_error"],
+                })
 
         # 7. 整理需要写入数据库的数据
         index_data.append({
@@ -178,4 +191,5 @@ def index_repository(
         "python_parse_success_count": python_parse_success_count,
         "python_parse_error_count": python_parse_error_count,
         "python_parse_skipped_count": python_parse_skipped_count,
+        "parse_errors": parse_errors,
     }

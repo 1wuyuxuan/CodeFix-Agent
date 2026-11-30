@@ -2111,3 +2111,106 @@ def test_approve_patch_automatic_rollback_restores_real_file(
     )
 
     assert git_diff.returncode == 0
+
+def test_approve_patch_database_persistence_failure_after_successful_application(
+    db_session,
+    tmp_path,
+    monkeypatch,
+):
+    """测试补丁应用和测试通过后，最终数据库保存失败的情况。"""
+
+    # 1. 创建真实 Git 仓库和待审核任务
+    _, task, record, patch_diff = create_review_ready_task(
+        db_session,
+        tmp_path,
+    )
+
+    source_file = tmp_path / "app" / "example.py"
+
+    original_source = source_file.read_text(
+        encoding="utf-8"
+    )
+
+    # 2. 创建一个能够通过的测试
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir(exist_ok=True)
+
+    test_file = tests_dir / "test_smoke.py"
+
+    test_file.write_text(
+        "def test_smoke():\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+
+    # 3. 保存原始数据库提交方法
+    original_commit = db_session.commit
+
+    commit_calls = 0
+
+    # 4. 只让最终一次数据库提交失败
+    def fail_final_commit():
+        nonlocal commit_calls
+
+        commit_calls += 1
+
+        if commit_calls == 2:
+            raise RuntimeError(
+                "Simulated final persistence failure"
+            )
+
+        original_commit()
+
+    monkeypatch.setattr(
+        db_session,
+        "commit",
+        fail_final_commit,
+    )
+
+
+    # 5. 执行真实审批流程
+    updated_task, updated_record = (
+        approve_patch_for_application(
+            db_session,
+            task.id,
+        )
+    )
+
+    # 6. 确认数据库提交次数
+    assert commit_calls == 3
+
+    # 7. 检查源码已经自动恢复
+    current_source = source_file.read_text(
+        encoding="utf-8"
+    )
+
+    assert current_source == original_source
+    assert current_source == 'print("old")\n'
+
+    # 8. 检查任务最终状态
+    assert updated_task.status == "failed"
+
+    # 9. 检查测试结果
+    assert updated_record.test_status == "passed"
+
+    assert updated_record.test_command is not None
+
+    # 10. 检查自动回滚结果
+    assert updated_record.rollback_status == "succeeded"
+
+    assert "Automatic rollback succeeded" in (
+        updated_record.rollback_message
+    )
+
+    # 11. 检查异常记录
+    assert "Simulated final persistence failure" in (
+        updated_record.error_message
+    )
+
+    assert "[Persistence Recovery]" in (
+        updated_record.test_output
+    )
+
+    assert "[Automatic Rollback]" in (
+        updated_record.test_output
+    )

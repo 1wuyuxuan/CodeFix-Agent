@@ -24,6 +24,14 @@ STOP_WORDS = {
     "can", "could", "should", "would",
     "please", "code", "file", "function",
     "problem", "issue", "bug", "error",
+    "app", "apps", "py",
+    "test", "tests", "testing",
+    "files", "currently",
+    "modify", "modified", "any",
+    "it", "its", "in", "do",
+    "does", "did", "should",
+    "would", "will", "also",
+    "return", "returns", "value",
 }
 
 
@@ -64,6 +72,23 @@ def _extract_search_terms(
     for raw_term in raw_terms:
 
         if not isinstance(raw_term, str):
+            continue
+
+        # 保留用户明确提供的相对文件路径
+        normalized_path = raw_term.strip().replace(
+            "\\", "/"
+        )
+
+        if re.fullmatch(
+            r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+",
+            normalized_path,
+        ):
+            term = normalized_path.casefold()
+
+            if term not in seen:
+                result.append(term)
+                seen.add(term)
+
             continue
 
         # 拆分驼峰命名
@@ -129,6 +154,36 @@ def _read_repository_file(
     except OSError:
         return ""
 
+def _contains_search_term(
+    text: str,
+    term: str,
+) -> bool:
+    """判断文本是否包含有效的检索词。"""
+
+    normalized_text = str(text or "").casefold()
+    normalized_term = term.strip().casefold()
+
+    if not normalized_term:
+        return False
+
+    # 英文标识符采用完整单词匹配
+    if re.fullmatch(
+        r"[a-z_][a-z0-9_]*",
+        normalized_term,
+    ):
+        pattern = (
+            rf"(?<![a-z0-9])"
+            rf"{re.escape(normalized_term)}"
+            rf"(?![a-z0-9])"
+        )
+
+        return re.search(
+            pattern,
+            normalized_text,
+        ) is not None
+
+    # 中文关键词保留短语包含匹配
+    return normalized_term in normalized_text
 
 # ============================
 # 4. 计算文件相关性
@@ -141,7 +196,12 @@ def _score_indexed_file(
 ) -> tuple[int, list[str]]:
     """根据文件路径、符号、导入和源码计算相关性。"""
 
-    path_text = record.relative_path.lower()
+    path_text = (
+        str(record.relative_path or "")
+        .replace("\\", "/")
+        .casefold()
+        .removeprefix("./")
+    )
 
     symbols_text = str(
         record.symbols or []
@@ -160,19 +220,35 @@ def _score_indexed_file(
 
         term_matched = False
 
-        if term in path_text:
+        normalized_term = (
+            term.strip()
+            .replace("\\", "/")
+            .casefold()
+            .removeprefix("./")
+        )
+
+        # 显式文件路径完全匹配
+        if "/" in normalized_term:
+
+            if path_text == normalized_term:
+                score += 20
+                matched_terms.append(term)
+
+            continue
+
+        if _contains_search_term(path_text, term):
             score += 6
             term_matched = True
 
-        if term in symbols_text:
+        if _contains_search_term(symbols_text, term):
             score += 5
             term_matched = True
 
-        if term in imports_text:
+        if _contains_search_term(imports_text, term):
             score += 3
             term_matched = True
 
-        if term in source_text:
+        if _contains_search_term(source_text, term):
             score += 1
             term_matched = True
 
@@ -476,12 +552,33 @@ def retrieve_problem_context(
 
         score = file_score_map[file_path] * 0.1
 
+        function_name = str(
+            definition.get("name", "")
+        ).casefold()
+
+        qualified_name = str(
+            definition.get("qualified_name", "")
+        ).casefold()
+
+        function_identifiers = {
+            function_name,
+            qualified_name,
+        }
+
         for term in search_terms:
 
-            if term in name_text:
+            normalized_term = term.casefold()
+
+            # 1. 函数名称完全匹配，给予最高分
+            if normalized_term in function_identifiers:
+                score += 10
+
+            # 2. 函数名称包含独立标识符
+            elif _contains_search_term(name_text, term):
                 score += 5
 
-            elif term in source_text:
+            # 3. 函数源码包含检索词
+            elif _contains_search_term(source_text, term):
                 score += 1
 
         candidate_map[key] = {

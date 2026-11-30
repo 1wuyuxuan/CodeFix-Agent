@@ -27,21 +27,44 @@ const pageTitle = computed(() =>
       </div>
 
       <nav class="navigation">
-        <RouterLink
-          to="/dashboard"
-          class="nav-item"
-        >
-          <span class="nav-icon">⌂</span>
-          <span>工作台</span>
-        </RouterLink>
+            <RouterLink
+              to="/dashboard"
+              class="nav-item"
+            >
+              <span class="nav-icon">⌂</span>
+              <span>工作台</span>
+            </RouterLink>
 
-        <RouterLink
-          to="/dependency-analysis"
-          class="nav-item"
-        >
-          <span class="nav-icon">⌘</span>
-          <span>依赖分析</span>
-        </RouterLink>
+            <RouterLink
+              to="/repository-management"
+              class="nav-item"
+            >
+              <span class="nav-icon">▤</span>
+              <span>仓库管理</span>
+            </RouterLink>
+
+            <RouterLink
+              to="/dependency-analysis"
+              class="nav-item"
+            >
+              <span class="nav-icon">⌘</span>
+              <span>依赖分析</span>
+            </RouterLink>
+
+            <RouterLink
+              to="/diagnosis"
+              class="nav-item"
+            >
+              <span class="nav-icon">⌕</span>
+              <span>Bug 智能诊断</span>
+            </RouterLink>
+                  <RouterLink
+            to="/repair-management"
+            class="nav-item"
+          >
+            <span class="nav-icon">⚙</span>
+            <span>AI 智能修复</span>
+          </RouterLink>
       </nav>
 
       <div class="sidebar-bottom">

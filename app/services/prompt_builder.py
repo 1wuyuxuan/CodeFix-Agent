@@ -321,14 +321,36 @@ def collect_related_definitions(
 
 def _format_problem_context(
     problem_context: dict[str, Any],
-) -> str:
-    """格式化用户问题及其相关代码检索结果。"""
+) -> dict[str, Any]:
+    """提取用户问题、检索摘要和相关函数。"""
 
     retrieval = problem_context.get("retrieval")
 
     if not isinstance(retrieval, dict):
         retrieval = problem_context
 
+    matched_files = retrieval.get("matched_files", [])
+
+    if not isinstance(matched_files, list):
+        matched_files = []
+
+    candidate_functions = retrieval.get(
+        "candidate_functions",
+        [],
+    )
+
+    related_functions = retrieval.get(
+        "related_functions",
+        [],
+    )
+
+    if not isinstance(candidate_functions, list):
+        candidate_functions = []
+
+    if not isinstance(related_functions, list):
+        related_functions = []
+
+    # 问题概况单独整理，不再将全部函数源码放入 JSON
     context = {
         "problem_description": problem_context.get(
             "problem_description",
@@ -342,30 +364,279 @@ def _format_problem_context(
             "search_terms",
             [],
         ),
-        "matched_files": retrieval.get(
-            "matched_files",
-            [],
-        ),
-        "candidate_functions": retrieval.get(
-            "candidate_functions",
-            [],
-        ),
-        "related_functions": retrieval.get(
-            "related_functions",
-            [],
-        ),
+        "matched_file_count": len(matched_files),
+        "matched_files": matched_files[:10],
         "retrieval_summary": retrieval.get(
             "retrieval_summary",
             {},
         ),
     }
 
-    return json.dumps(
-        context,
-        ensure_ascii=False,
-        indent=2,
-        default=str,
+    return {
+        "overview": json.dumps(
+            context,
+            ensure_ascii=False,
+            indent=2,
+            default=str,
+        ),
+        "candidate_functions": candidate_functions,
+        "related_functions": related_functions,
+    }
+
+
+
+def _format_problem_function(
+    item: dict[str, Any],
+    function_type: str,
+    max_source_chars: int = 900,
+) -> tuple[str, bool]:
+    """格式化问题检索得到的候选函数或关联函数。"""
+
+    name = item.get("name", "unknown")
+
+    qualified_name = item.get(
+        "qualified_name",
+        name,
     )
+
+    lines = [
+        f"函数名称：{name}",
+        f"完整名称：{qualified_name}",
+        f"类型：{item.get('kind', 'function')}",
+        f"文件：{item.get('file', 'unknown')}",
+        (
+            f"代码范围：{item.get('lineno')} - "
+            f"{item.get('end_lineno')}"
+        ),
+    ]
+
+    # 统一格式化列表字段，避免字符串被拆成单个字符
+    def format_items(value: Any) -> str:
+
+        if isinstance(value, str):
+            values = [value] if value else []
+
+        elif isinstance(value, (list, tuple, set)):
+            values = [
+                str(item)
+                for item in value
+                if item is not None
+            ]
+
+        else:
+            values = []
+
+        return ", ".join(values) or "无"
+
+    if function_type == "candidate":
+
+        score = item.get("score")
+
+        if score is not None:
+            lines.append(f"相关性评分：{score}")
+
+        callers = format_items(item.get("callers"))
+        callees = format_items(item.get("callees"))
+
+        lines.extend([
+            f"调用者：{callers}",
+            f"被调用函数：{callees}",
+        ])
+
+    else:
+
+        relations = format_items(item.get("relations"))
+        related_to = format_items(item.get("related_to"))
+
+        lines.extend([
+            f"关联关系：{relations}",
+            f"关联目标：{related_to}",
+        ])
+
+    # 处理函数源码
+    source = item.get("source")
+    source_truncated = False
+
+    if isinstance(source, dict):
+
+        # 确保源码内容为字符串
+        raw_content = source.get("content", "")
+
+        source_content = (
+            raw_content
+            if isinstance(raw_content, str)
+            else ""
+        )
+
+        source_truncated = (
+            len(source_content) > max_source_chars
+        )
+
+        # 使用规范化后的源码数据
+        normalized_source = dict(source)
+        normalized_source["content"] = source_content
+
+        source_text = format_source(
+            normalized_source,
+            max_source_chars,
+        )
+
+    elif isinstance(source, str):
+
+        source_text, source_truncated = truncate_text(
+            source,
+            max_source_chars,
+        )
+
+        source_text = (
+            f"```python\n{source_text}\n```"
+        )
+
+    else:
+
+        source_text = "源码暂不可用。"
+
+    lines.extend([
+        "",
+        "相关源码：",
+        source_text,
+    ])
+
+    return "\n".join(lines), source_truncated
+
+
+
+def _rank_problem_related_functions(
+    candidate_functions: list[dict[str, Any]],
+    related_functions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """根据关联候选函数的重要程度，对关联函数排序。"""
+
+    # 1. 建立候选函数名称与相关度评分的映射
+    candidate_scores: dict[str, tuple[str, float]] = {}
+
+    for index, candidate in enumerate(candidate_functions):
+
+        qualified_name = candidate.get("qualified_name")
+        name = candidate.get("name")
+
+        try:
+            score = float(candidate.get("score", 0) or 0)
+        except (TypeError, ValueError):
+            score = 0.0
+
+        candidate_id = str(
+            qualified_name or name or f"candidate_{index}"
+        )
+
+        # 同时支持完整名称和普通函数名称
+        for identifier in (qualified_name, name):
+
+            if not identifier:
+                continue
+
+            key = str(identifier)
+
+            previous = candidate_scores.get(key)
+
+            if previous is None or score > previous[1]:
+                candidate_scores[key] = (
+                    candidate_id,
+                    score,
+                )
+
+    # 2. 计算每个关联函数的排序依据
+    ranked_items = []
+
+    for original_index, item in enumerate(related_functions):
+
+        related_to = item.get("related_to") or []
+
+        if isinstance(related_to, str):
+            related_to = [related_to]
+
+        # 记录该关联函数涉及的候选函数
+        linked_scores: dict[str, float] = {}
+
+        for related_name in related_to:
+
+            candidate_info = candidate_scores.get(
+                str(related_name)
+            )
+
+            if candidate_info is None:
+                continue
+
+            candidate_id, score = candidate_info
+
+            linked_scores[candidate_id] = max(
+                linked_scores.get(candidate_id, score),
+                score,
+            )
+
+        scores = list(linked_scores.values())
+
+        # 最高关联候选函数评分
+        best_score = max(
+            scores,
+            default=float("-inf"),
+        )
+
+        # 所有关联候选函数评分之和
+        total_score = sum(scores)
+
+        # 关联候选函数数量
+        linked_count = len(scores)
+
+        # 关联关系类型数量
+        relations = item.get("relations") or []
+
+        if isinstance(relations, str):
+            relations = [relations]
+
+        relation_count = len({
+            str(relation)
+            for relation in relations
+        })
+
+        # 是否存在可用源码
+        source = item.get("source")
+
+        if isinstance(source, str):
+            has_source = bool(source.strip())
+
+        elif isinstance(source, dict):
+            has_source = bool(
+                str(source.get("content", "")).strip()
+            )
+
+        else:
+            has_source = bool(source)
+
+        # 3. 构建排序键
+        sort_key = (
+            -best_score,
+            -total_score,
+            -linked_count,
+            -relation_count,
+            -int(has_source),
+            original_index,
+        )
+
+        ranked_items.append((
+            sort_key,
+            item,
+        ))
+
+    # 4. 按优先级排序
+    ranked_items.sort(
+        key=lambda pair: pair[0]
+    )
+
+    return [
+        item
+        for _, item in ranked_items
+    ]
 
 
 def build_diagnosis_prompt(
@@ -435,7 +706,7 @@ def build_diagnosis_prompt(
 
     sections: list[str] = []
 
-    used_chars = len(prefix)
+    used_chars = 0
 
     truncated_count = 0
     diff_truncated_count = 0
@@ -447,20 +718,89 @@ def build_diagnosis_prompt(
 
     budget_exhausted = False
 
+    # Prompt 分组预算管理
+    available_budget = max(
+        0,
+        max_chars - len(prefix),
+    )
+
+    if problem_context is None:
+        # 仓库变更诊断
+        budget_order = [
+            "core",
+            "changes",
+            "supplemental",
+        ]
+
+        reserve_ratios = {
+            "changes": 0.60,
+            "supplemental": 0.15,
+        }
+
+    else:
+        # 问题驱动诊断
+        budget_order = [
+            "core",
+            "candidates",
+            "related",
+            "changes",
+            "supplemental",
+        ]
+
+        reserve_ratios = {
+            "candidates": 0.36,
+            "related": 0.18,
+            "changes": 0.12,
+            "supplemental": 0.10,
+        }
+
+    # 各组预留的最低字符预算
+    group_reserved_chars = {
+        name: int(
+            available_budget * reserve_ratios.get(name, 0)
+        )
+        for name in budget_order
+    }
+
+    # 各组实际使用的字符数
+    group_used_chars = {
+        name: 0
+        for name in budget_order
+    }
+
+    # 各分组内容纳入情况统计
+    group_stats = {
+        name: {
+            "fully_included_count": 0,
+            "truncated_count": 0,
+            "omitted_count": 0,
+        }
+        for name in budget_order
+    }
+
     def add_section(
-        title: str,
-        content: str,
-        item_limit: int | None = None,
+            title: str,
+            content: str,
+            item_limit: int | None = None,
+            *,
+            group: str = "supplemental",
     ) -> bool:
-        """添加内容，并严格控制总字符数。"""
+        """添加 Prompt 内容，并执行分组预算控制。"""
 
         nonlocal used_chars
         nonlocal truncated_count
         nonlocal omitted_count
         nonlocal budget_exhausted
 
+        if group not in group_used_chars:
+            raise ValueError(
+                f"Unknown Prompt budget group: {group}"
+            )
+
+        # 全局预算已经耗尽
         if budget_exhausted:
             omitted_count += 1
+            group_stats[group]["omitted_count"] += 1
             return False
 
         block = (
@@ -468,6 +808,7 @@ def build_diagnosis_prompt(
             f"{content}\n"
         )
 
+        # 1. 应用单项字符限制
         item_truncated = False
 
         if item_limit is not None:
@@ -476,37 +817,84 @@ def build_diagnosis_prompt(
                 item_limit,
             )
 
-        remaining = max_chars - used_chars
+        # 2. 计算全局剩余预算
+        remaining = available_budget - used_chars
 
         if remaining <= 0:
             omitted_count += 1
+            group_stats[group]["omitted_count"] += 1
+
             budget_exhausted = True
             return False
 
-        # 如果超过剩余预算，只保留能够容纳的内容
-        if len(block) > remaining:
+        # 3. 为后续分组保留最低预算
+        group_index = budget_order.index(group)
 
-            block, _ = truncate_text(
+        future_groups = budget_order[
+                        group_index + 1:
+                        ]
+
+        future_reserved = sum(
+            max(
+                0,
+                group_reserved_chars[name]
+                - group_used_chars[name],
+            )
+            for name in future_groups
+        )
+
+        # 当前分组可以使用的预算
+        available = max(
+            0,
+            remaining - future_reserved,
+        )
+
+        if available <= 0:
+            omitted_count += 1
+            group_stats[group]["omitted_count"] += 1
+            return False
+
+        # 4. 检查当前内容是否超过可用预算
+        budget_truncated = False
+
+        if len(block) > available:
+            block, budget_truncated = truncate_text(
                 block,
-                remaining,
+                available,
             )
 
-            if block:
-                sections.append(block)
-                used_chars += len(block)
+        if not block:
+            omitted_count += 1
+            group_stats[group]["omitted_count"] += 1
+            return False
 
-            truncated_count += 1
-            budget_exhausted = True
 
-            return bool(block)
 
+        # 5. 写入 Prompt
         sections.append(block)
+
         used_chars += len(block)
 
-        if item_truncated:
+        group_used_chars[group] += len(block)
+
+        # 6. 统计分组纳入情况
+        if item_truncated or budget_truncated:
+
             truncated_count += 1
 
+            group_stats[group]["truncated_count"] += 1
+
+        else:
+
+            group_stats[group]["fully_included_count"] += 1
+
+        # 7. 更新全局预算状态
+        if used_chars >= available_budget:
+            budget_exhausted = True
+
         return True
+
+
 
     # 1. 仓库基本信息
     repository_info = json.dumps(
@@ -528,19 +916,217 @@ def build_diagnosis_prompt(
         "仓库基本信息",
         basic_info,
         1800,
+        group="core",
     )
 
     # 2. 用户问题及相关代码检索结果
+    problem_retrieval_metadata = {
+        "candidate_function_count": 0,
+        "included_candidate_function_count": 0,
+        "omitted_candidate_function_count": 0,
+        "candidate_source_truncated_count": 0,
+        "related_function_count": 0,
+        "included_related_function_count": 0,
+        "omitted_related_function_count": 0,
+        "related_source_truncated_count": 0,
+    }
+
     if problem_context is not None:
-        problem_context_text = _format_problem_context(
+
+        problem_data = _format_problem_context(
             problem_context
         )
 
+        # 2.1 用户问题和检索摘要
         add_section(
-            "用户问题与相关代码检索结果",
-            problem_context_text,
-            5000,
+            "用户问题与检索摘要",
+            problem_data["overview"],
+            1800,
+            group="core",
         )
+
+        # 2.2 按相关性评分排列候选函数
+        candidate_functions = [
+            item
+            for item in problem_data["candidate_functions"]
+            if isinstance(item, dict)
+        ]
+
+        def get_candidate_score(item):
+            try:
+                return float(item.get("score") or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        candidate_functions.sort(
+            key=get_candidate_score,
+            reverse=True,
+        )
+
+        problem_retrieval_metadata[
+            "candidate_function_count"
+        ] = len(candidate_functions)
+
+        max_problem_candidates = 8
+
+        selected_candidates = candidate_functions[
+                              :max_problem_candidates
+                              ]
+
+        problem_retrieval_metadata[
+            "omitted_candidate_function_count"
+        ] = max(
+            0,
+            len(candidate_functions) - max_problem_candidates,
+        )
+
+        for index, item in enumerate(selected_candidates):
+
+            name = item.get(
+                "qualified_name",
+                item.get("name", "unknown"),
+            )
+
+            content, source_truncated = _format_problem_function(
+                item,
+                function_type="candidate",
+                max_source_chars=900,
+            )
+
+            added = add_section(
+                f"高相关候选函数：{name}",
+                content,
+                1500,
+                group="candidates",
+            )
+
+            if added:
+
+                problem_retrieval_metadata[
+                    "included_candidate_function_count"
+                ] += 1
+
+                if source_truncated:
+                    problem_retrieval_metadata[
+                        "candidate_source_truncated_count"
+                    ] += 1
+
+
+            else:
+
+                problem_retrieval_metadata[
+                    "omitted_candidate_function_count"
+                ] += len(selected_candidates) - index
+
+                # add_section 已经统计当前未纳入的函数
+                # 这里补充统计 break 跳过的剩余函数
+                remaining_omitted = (
+                    len(selected_candidates) - index - 1
+                )
+
+                if remaining_omitted > 0:
+
+                    omitted_count += remaining_omitted
+
+                    group_stats["candidates"][
+                        "omitted_count"
+                    ] += remaining_omitted
+
+                break
+
+        # 2.3 添加候选函数的上下游关联函数
+
+        # 获取有效候选函数
+        candidate_functions = [
+            item
+            for item in problem_data.get("candidate_functions", [])
+            if isinstance(item, dict)
+        ]
+
+        # 获取有效关联函数
+        related_functions = [
+            item
+            for item in problem_data.get("related_functions", [])
+            if isinstance(item, dict)
+        ]
+
+        problem_retrieval_metadata[
+            "related_function_count"
+        ] = len(related_functions)
+
+        # 根据候选函数相关度重新排列关联函数
+        related_functions = _rank_problem_related_functions(
+            candidate_functions=candidate_functions,
+            related_functions=related_functions,
+        )
+
+        # 最多纳入 8 个关联函数
+        max_problem_related = 8
+
+        selected_related = related_functions[
+                           :max_problem_related
+                           ]
+
+        problem_retrieval_metadata[
+            "omitted_related_function_count"
+        ] = max(
+            0,
+            len(related_functions) - max_problem_related,
+        )
+
+        for index, item in enumerate(selected_related):
+
+            name = item.get(
+                "qualified_name",
+                item.get("name", "unknown"),
+            )
+
+            content, source_truncated = _format_problem_function(
+                item,
+                function_type="related",
+                max_source_chars=700,
+            )
+
+            added = add_section(
+                f"上下游关联函数：{name}",
+                content,
+                1100,
+                group="related",
+            )
+
+            if added:
+
+                problem_retrieval_metadata[
+                    "included_related_function_count"
+                ] += 1
+
+                if source_truncated:
+                    problem_retrieval_metadata[
+                        "related_source_truncated_count"
+                    ] += 1
+
+
+            else:
+
+                problem_retrieval_metadata[
+                    "omitted_related_function_count"
+                ] += len(selected_related) - index
+
+                # add_section 已经统计当前未纳入的函数
+                # 这里补充统计 break 跳过的剩余函数
+                remaining_omitted = (
+                    len(selected_related) - index - 1
+                )
+
+                if remaining_omitted > 0:
+
+                    omitted_count += remaining_omitted
+
+                    group_stats["related"][
+                        "omitted_count"
+                    ] += remaining_omitted
+
+                break
 
     # 2. 变更文件清单
     inventory: list[str] = []
@@ -556,6 +1142,7 @@ def build_diagnosis_prompt(
         "变更文件清单",
         "\n".join(inventory) if inventory else "没有检测到变更文件。",
         2200,
+        group="changes",
     )
 
     # 3. 按模块优先级排序
@@ -660,6 +1247,7 @@ def build_diagnosis_prompt(
             f"代码变更：{file_info.get('path')}",
             content,
             max_diff_chars_per_file + 300,
+            group="changes",
         )
 
         if added:
@@ -748,6 +1336,7 @@ f"{format_symbol(symbol_context, max_source_chars=max_source_chars)}"
             f"变更符号：{symbol_name}",
             content,
             1400,
+            group="supplemental",
         )
 
         if added:
@@ -836,6 +1425,7 @@ f"{format_symbol(symbol_context, max_source_chars=max_source_chars)}"
             f"关联代码：{name}",
             content,
             1000,
+            group="supplemental",
         )
 
         if added:
@@ -908,6 +1498,40 @@ f"{format_symbol(symbol_context, max_source_chars=max_source_chars)}"
             "truncated_diff_count": diff_truncated_count,
             "omitted_section_count": omitted_count,
             "budget_exhausted": budget_exhausted,
+            "problem_retrieval": problem_retrieval_metadata,
+
+            "budget_summary": {
+                "max_chars": max_chars,
+                "prefix_chars": len(prefix),
+                "section_chars": used_chars,
+                "total_prompt_chars": len(user_prompt),
+                "remaining_chars": max(
+                    0,
+                    max_chars - len(user_prompt),
+                ),
+
+                "groups": {
+                    name: {
+                        "minimum_reserved_chars": group_reserved_chars[name],
+                        "used_chars": group_used_chars[name],
+                        **group_stats[name],
+                    }
+                    for name in budget_order
+                },
+
+                "totals": {
+                    key: sum(
+                        group_stats[name][key]
+                        for name in budget_order
+                    )
+                    for key in (
+                        "fully_included_count",
+                        "truncated_count",
+                        "omitted_count",
+                    )
+                },
+            },
+
         },
     }
 

@@ -20,6 +20,18 @@ index 1111111..2222222 100644
      return total / count
 """
 
+BOM_CRLF_PATCH = (
+    "diff --git a/sample.py b/sample.py\n"
+    "index 1111111..2222222 100644\n"
+    "--- a/sample.py\n"
+    "+++ b/sample.py\n"
+    "@@ -1,2 +1,2 @@\n"
+    " \ufeffdef add(a, b):\n"
+    "-    return a * b\n"
+    "\\ No newline at end of file\n"
+    "+    return a + b\n"
+    "\\ No newline at end of file\n"
+)
 
 def create_git_repo(tmp_path, extra_files=None):
     """创建带有初始提交的临时 Git 仓库。"""
@@ -358,6 +370,7 @@ def test_apply_patch_timeout_marks_outcome_unknown(
         if command == [
             "git",
             "apply",
+            "--ignore-space-change",
             "--whitespace=error",
         ]:
             raise subprocess.TimeoutExpired(
@@ -674,6 +687,7 @@ def test_rollback_patch_timeout_marks_outcome_unknown(
             "git",
             "apply",
             "--reverse",
+            "--ignore-space-change",
             "--whitespace=error",
         ]:
             raise subprocess.TimeoutExpired(
@@ -704,3 +718,73 @@ def test_rollback_patch_timeout_marks_outcome_unknown(
     assert result.outcome_unknown is True
     assert "timed out" in result.message.lower()
     assert "outcome is unknown" in result.message.lower()
+
+def test_apply_patch_supports_bom_crlf_without_final_newline(
+    tmp_path,
+):
+    """测试应用补丁时保留 BOM、CRLF 和无末尾换行符。"""
+
+    original_content = (
+        b"\xef\xbb\xbfdef add(a, b):\r\n"
+        b"    return a * b"
+    )
+
+    root = create_git_repo(
+        tmp_path,
+        {
+            "sample.py": original_content,
+        },
+    )
+
+    source = root / "sample.py"
+
+    result = apply_patch(
+        root,
+        "sample.py",
+        BOM_CRLF_PATCH,
+    )
+
+    assert result.applied is True
+
+    updated_content = source.read_bytes()
+
+    assert updated_content == (
+        b"\xef\xbb\xbfdef add(a, b):\r\n"
+        b"    return a + b"
+    )
+
+def test_rollback_patch_supports_bom_crlf_without_final_newline(
+    tmp_path,
+):
+    """测试回滚后完整恢复原始文件格式。"""
+
+    original_content = (
+        b"\xef\xbb\xbfdef add(a, b):\r\n"
+        b"    return a * b"
+    )
+
+    root = create_git_repo(
+        tmp_path,
+        {
+            "sample.py": original_content,
+        },
+    )
+
+    source = root / "sample.py"
+
+    apply_result = apply_patch(
+        root,
+        "sample.py",
+        BOM_CRLF_PATCH,
+    )
+
+    assert apply_result.applied is True
+
+    rollback_result = rollback_patch(
+        root,
+        "sample.py",
+        BOM_CRLF_PATCH,
+    )
+
+    assert rollback_result.applied is True
+    assert source.read_bytes() == original_content

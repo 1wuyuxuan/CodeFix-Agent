@@ -945,22 +945,179 @@ def approve_patch_for_application(
     )
 
     # 7. 保存本轮修复、测试和回滚结果
-    return finish_repair_attempt(
-        db=db,
-        repair_task_id=repair_task_id,
-        repair_record_id=record.id,
-        diagnosis=record.diagnosis,
-        root_cause=record.root_cause,
-        patch_diff=record.patch_diff,
-        test_command=test_command,
-        test_output=test_output,
-        test_status=test_status,
-        task_status=task_status,
-        error_message=error_message,
-        rollback_status=rollback_status,
-        rollback_message=rollback_message,
+    try:
+        return finish_repair_attempt(
+            db=db,
+            repair_task_id=repair_task_id,
+            repair_record_id=record.id,
+            diagnosis=record.diagnosis,
+            root_cause=record.root_cause,
+            patch_diff=record.patch_diff,
+            test_command=test_command,
+            test_output=test_output,
+            test_status=test_status,
+            task_status=task_status,
+            error_message=error_message,
+            rollback_status=rollback_status,
+            rollback_message=rollback_message,
+        )
 
-    )
+    except Exception as persist_exc:
+
+        persistence_error = (
+            "Failed to persist the final repair result: "
+            f"{type(persist_exc).__name__}: {persist_exc}"
+        )
+
+        # 1. 恢复数据库会话，并重新确认实际任务状态
+        try:
+            db.rollback()
+            db.refresh(task)
+            db.refresh(record)
+
+        except Exception as state_exc:
+            raise PatchApplicationError(
+                "Final repair result persistence failed. "
+                "The database state could not be verified. "
+                "The patch may still be applied. "
+                "Manual inspection is required. "
+                f"Persistence error: {persistence_error}. "
+                f"State verification error: {state_exc}"
+            ) from state_exc
+
+        # 2. 如果数据库实际上已经提交成功，不再执行回滚
+        if (
+                task.status == "completed"
+                and record.test_status == "passed"
+        ):
+            return task, record
+
+        # 3. 确认任务仍处于 applying 状态
+        if task.status != "applying":
+            raise PatchApplicationError(
+                "Final repair result persistence failed. "
+                f"Current task status is {task.status}. "
+                "Cannot safely determine whether rollback is required. "
+                "Manual inspection is required."
+            ) from persist_exc
+
+        # 4. 只有之前没有尝试过回滚，才执行新的回滚
+        if rollback_status == "not_attempted":
+
+            try:
+                rollback_result = rollback_patch(
+                    repository_path=repository.local_path,
+                    relative_path=target_file,
+                    patch_diff=record.patch_diff,
+                )
+
+                # 优先判断回滚结果是否未知
+                if getattr(
+                        rollback_result,
+                        "outcome_unknown",
+                        False,
+                ):
+                    rollback_status = "unknown"
+
+                    rollback_message = (
+                        "Automatic rollback outcome is unknown. "
+                        f"Reason: {rollback_result.message}. "
+                        "Manual inspection is required."
+                    )
+
+                elif rollback_result.applied:
+                    rollback_status = "succeeded"
+
+                    rollback_message = (
+                        "Automatic rollback succeeded because "
+                        "final repair result persistence failed."
+                    )
+
+                else:
+                    rollback_status = "failed"
+
+                    rollback_message = (
+                        "Automatic rollback failed: "
+                        f"{rollback_result.message}. "
+                        "Manual intervention is required."
+                    )
+
+                    if rollback_result.stderr:
+                        rollback_message += (
+                            f" Details: {rollback_result.stderr}"
+                        )
+
+            except Exception as rollback_exc:
+                rollback_status = "unknown"
+
+                rollback_message = (
+                    "Automatic rollback raised an unexpected exception: "
+                    f"{type(rollback_exc).__name__}: {rollback_exc}. "
+                    "The rollback outcome is unknown. "
+                    "Manual inspection is required."
+                )
+
+        else:
+            # 此前已经尝试过回滚，保留原来的回滚结果
+            # 避免重复撤销补丁
+            pass
+
+        # 5. 记录数据库保存异常和自动回滚结果
+        recovery_output = test_output or ""
+
+        recovery_output += (
+                "\n\n[Persistence Recovery]\n"
+                + persistence_error
+        )
+
+        recovery_output += (
+                "\n\n[Automatic Rollback]\n"
+                + rollback_message
+        )
+
+        recovery_error_parts = [
+            part
+            for part in (
+                error_message,
+                persistence_error,
+                rollback_message,
+            )
+            if part
+        ]
+
+        recovery_error_message = " ".join(
+            recovery_error_parts
+        )
+
+        # 6. 再次保存失败状态和回滚结果
+        try:
+            return finish_repair_attempt(
+                db=db,
+                repair_task_id=repair_task_id,
+                repair_record_id=record.id,
+                diagnosis=record.diagnosis,
+                root_cause=record.root_cause,
+                patch_diff=record.patch_diff,
+                test_command=test_command,
+                test_output=recovery_output,
+                test_status=test_status,
+                task_status="failed",
+                error_message=recovery_error_message,
+                rollback_status=rollback_status,
+                rollback_message=rollback_message,
+            )
+
+        except Exception as recovery_exc:
+            db.rollback()
+
+            raise PatchApplicationError(
+                "The repair result could not be persisted. "
+                f"{persistence_error} "
+                f"{rollback_message} "
+                "Recovery status could not be saved. "
+                "Manual inspection is required."
+            ) from recovery_exc
+
 
 # ============================
 # 12. 人工拒绝补丁

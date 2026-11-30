@@ -1,13 +1,16 @@
 import ast
 import builtins
+import sys
+
 import pytest
+
+import app.services.dependency_analyzer as dependency_analyzer_module
 
 from app.services.dependency_analyzer import (
     analyze_repository_dependencies,
     module_file,
     resolve_import_base,
 )
-
 
 def write_file(root, relative_path, content):
     path = root / relative_path
@@ -3065,3 +3068,272 @@ def outer(flag):
     assert call["resolution_method"] == (
         "conditional_imported_module"
     )
+
+
+# ============================================================
+# Recursion protection regression tests
+# ============================================================
+
+
+def test_get_call_name_handles_deep_ast_without_recursion_error():
+    """深层属性链和函数调用不应触发递归异常。"""
+
+    depth = sys.getrecursionlimit() + 100
+
+    # 深层属性链
+    node = ast.Name(id="root", ctx=ast.Load())
+
+    for _ in range(depth):
+        node = ast.Attribute(
+            value=node,
+            attr="child",
+            ctx=ast.Load(),
+        )
+
+    result = dependency_analyzer_module.get_call_name(node)
+
+    assert result is not None
+    assert result.startswith("root.child")
+    assert result.count(".") == depth
+
+    # 深层函数调用
+    node = ast.Name(id="factory", ctx=ast.Load())
+
+    for _ in range(depth):
+        node = ast.Call(
+            func=node,
+            args=[],
+            keywords=[],
+        )
+
+    assert dependency_analyzer_module.get_call_name(node) == "factory"
+
+
+def test_annotation_helpers_handle_deep_nested_annotations():
+    """注解解析应保留正常推断，并限制极深层递归。"""
+
+    def parse_annotation(source):
+        return ast.parse(source, mode="eval").body
+
+    # 正常类型注解
+    normal_cases = [
+        ("str", "str"),
+        ("list[int]", "list"),
+        ("dict[str, int]", "dict"),
+        ("Optional[str]", "str"),
+        ("Optional[list[int]]", "list"),
+        ("Union[str, None]", "str"),
+        ("int | None", "int"),
+    ]
+
+    for source, expected in normal_cases:
+        result = dependency_analyzer_module._annotation_type_name(
+            parse_annotation(source)
+        )
+        assert result == expected
+
+    # 正常容器元素类型
+    element_cases = [
+        ("list[int]", "int"),
+        ("dict[str, int]", "str"),
+        ("Optional[list[int]]", "int"),
+        ("Union[list[str], None]", "str"),
+        ("list[Optional[str]]", "str"),
+        ("tuple[int, str]", "int"),
+    ]
+
+    for source, expected in element_cases:
+        result = dependency_analyzer_module._annotation_element_type_name(
+            parse_annotation(source)
+        )
+        assert result == expected
+
+    # 正常范围内的嵌套注解
+    node = parse_annotation("list[int]")
+
+    for _ in range(30):
+        node = ast.Subscript(
+            value=ast.Name(id="Optional", ctx=ast.Load()),
+            slice=node,
+            ctx=ast.Load(),
+        )
+
+    assert dependency_analyzer_module._annotation_type_name(node) == "list"
+    assert dependency_analyzer_module._annotation_element_type_name(node) == "int"
+
+    # 超深层注解
+    depth = sys.getrecursionlimit() + 100
+    node = ast.Name(id="int", ctx=ast.Load())
+
+    for _ in range(depth):
+        node = ast.Subscript(
+            value=ast.Name(id="Optional", ctx=ast.Load()),
+            slice=node,
+            ctx=ast.Load(),
+        )
+
+    assert dependency_analyzer_module._annotation_type_name(node) is None
+    assert dependency_analyzer_module._annotation_element_type_name(node) is None
+
+
+def test_infer_expression_type_handles_deep_expression():
+    """表达式类型推断应安全处理超深层 Await。"""
+
+    depth = sys.getrecursionlimit() + 100
+
+    node = ast.Name(id="value", ctx=ast.Load())
+
+    for _ in range(depth):
+        node = ast.Await(value=node)
+
+    result = dependency_analyzer_module._infer_expression_type(
+        node,
+        {"value": "str"},
+        {},
+        {},
+    )
+
+    assert result is None
+    # 深层递归结束后，正常类型推断不应受到影响
+    normal_result = dependency_analyzer_module._infer_expression_type(
+        ast.Name(id="value", ctx=ast.Load()),
+        {"value": "str"},
+        {},
+        {},
+    )
+
+    assert normal_result == "str"
+
+
+def test_infer_iterable_item_type_handles_deep_calls():
+    """可迭代对象类型推断应安全处理超深层函数调用。"""
+
+    depth = sys.getrecursionlimit() + 100
+
+    node = ast.Name(id="items", ctx=ast.Load())
+
+    for _ in range(depth):
+        node = ast.Call(
+            func=ast.Name(id="sorted", ctx=ast.Load()),
+            args=[node],
+            keywords=[],
+        )
+
+    result = dependency_analyzer_module._infer_iterable_item_type(
+        node,
+        {"items[]": "int"},
+        {},
+        {},
+        {},
+        {},
+    )
+
+    assert result is None
+
+
+def test_infer_dict_value_type_handles_deep_nested_dict():
+    """字典 Value 类型推断应保留正常结果并限制递归。"""
+
+    # 普通字典
+    simple_dict = ast.Dict(
+        keys=[ast.Constant(value="name")],
+        values=[ast.Constant(value="hello")],
+    )
+
+    result = dependency_analyzer_module._infer_dict_value_type(
+        simple_dict,
+        {},
+        {},
+        {},
+        depth=1,
+    )
+
+    assert result == "str"
+
+    # 嵌套字典
+    nested_dict = ast.Dict(
+        keys=[ast.Constant(value="outer")],
+        values=[
+            ast.Dict(
+                keys=[ast.Constant(value="inner")],
+                values=[ast.Constant(value=123)],
+            )
+        ],
+    )
+
+    result = dependency_analyzer_module._infer_dict_value_type(
+        nested_dict,
+        {},
+        {},
+        {},
+        depth=2,
+    )
+
+    assert result == "int"
+
+    # 超深层嵌套字典
+    depth = sys.getrecursionlimit() + 100
+
+    node = ast.Constant(value=1)
+
+    for _ in range(depth):
+        node = ast.Dict(
+            keys=[ast.Constant(value="key")],
+            values=[node],
+        )
+
+    result = dependency_analyzer_module._infer_dict_value_type(
+        node,
+        {},
+        {},
+        {},
+        depth=depth + 1,
+    )
+
+    assert result is None
+
+
+def test_infer_dict_value_item_type_handles_deep_nested_dict():
+    """字典 Value 元素类型推断应安全处理深层结构。"""
+
+    # 普通字典中的列表元素
+    simple_dict = ast.Dict(
+        keys=[ast.Constant(value="items")],
+        values=[
+            ast.List(
+                elts=[
+                    ast.Constant(value=1),
+                    ast.Constant(value=2),
+                ],
+                ctx=ast.Load(),
+            )
+        ],
+    )
+
+    result = dependency_analyzer_module._infer_dict_value_item_type(
+        simple_dict,
+        {},
+        {},
+        depth=1,
+    )
+
+    assert result == "int"
+
+    # 超深层字典
+    depth = sys.getrecursionlimit() + 100
+    node = ast.Constant(value=1)
+
+    for _ in range(depth):
+        node = ast.Dict(
+            keys=[ast.Constant(value="key")],
+            values=[node],
+        )
+
+    result = dependency_analyzer_module._infer_dict_value_item_type(
+        node,
+        {},
+        {},
+        depth=depth + 1,
+    )
+
+    assert result is None

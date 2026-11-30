@@ -242,14 +242,21 @@ def apply_patch(
         )
 
     # 4. 使用 Git Apply 正式应用补丁
-    try:
 
+    git_args = [
+        "git",
+        "apply",
+        "--ignore-space-change",
+    ]
+
+    # 只有补丁包含无末尾换行符标记时才启用
+    if "\\ No newline at end of file" in patch_diff:
+        git_args.append("--inaccurate-eof")
+
+    git_args.append("--whitespace=error")
+    try:
         result = subprocess.run(
-            [
-                "git",
-                "apply",
-                "--whitespace=error",
-            ],
+            git_args,
             cwd=root,
             input=patch_diff.encode("utf-8"),
             capture_output=True,
@@ -412,14 +419,24 @@ def rollback_patch(
         )
 
     # 4. 使用 Git Reverse Apply 执行回滚
+
+    # 构建 Git 回滚命令
+    git_args = [
+        "git",
+        "apply",
+        "--reverse",
+        "--ignore-space-change",
+    ]
+
+    # 只有补丁包含无末尾换行符标记时才启用
+    if "\\ No newline at end of file" in patch_diff:
+        git_args.append("--inaccurate-eof")
+
+    git_args.append("--whitespace=error")
+
     try:
         result = subprocess.run(
-            [
-                "git",
-                "apply",
-                "--reverse",
-                "--whitespace=error",
-            ],
+            git_args,
             cwd=root,
             input=patch_diff.encode("utf-8"),
             capture_output=True,

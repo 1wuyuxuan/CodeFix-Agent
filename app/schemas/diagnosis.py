@@ -1,5 +1,5 @@
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -110,6 +110,75 @@ class RepositoryDiagnosis(BaseModel):
     summary: str = Field(
         min_length=1,
     )
+
+
+class LLMMetaResponse(BaseModel):
+    """LLM 调用统计信息。"""
+
+    model: str
+    request_id: str | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+    finish_reason: str | None = None
+    latency_ms: float | None = None
+
+
+class ValidationSummaryResponse(BaseModel):
+    """Bug 验证统计信息。"""
+
+    total_findings: int
+    status_counts: dict[str, int] = Field(
+        default_factory=dict,
+    )
+
+
+class DiagnosisResponse(BaseModel):
+    """仓库 Bug 诊断响应模型。"""
+
+    repository_path: str
+
+    diagnosis: RepositoryDiagnosis
+
+    raw_llm_response: str
+
+    prompt_metadata: dict[str, Any] = Field(
+        default_factory=dict,
+    )
+
+    llm_metadata: LLMMetaResponse
+
+    change_metadata: dict[str, Any] = Field(
+        default_factory=dict,
+    )
+
+    validation_summary: ValidationSummaryResponse
+
+
+class ProblemContextResponse(BaseModel):
+    """问题驱动诊断的检索上下文。"""
+
+    problem_description: str
+    problem_summary: str = ""
+
+    search_terms: list[str] = Field(
+        default_factory=list,
+    )
+
+    retrieval: dict[str, Any] = Field(
+        default_factory=dict,
+    )
+
+    pipeline_summary: dict[str, Any] = Field(
+        default_factory=dict,
+    )
+
+
+class ProblemDiagnosisResponse(DiagnosisResponse):
+    """问题驱动 Bug 诊断响应模型。"""
+
+    problem_context: ProblemContextResponse
+
 
 class ProblemDiagnosisRequest(BaseModel):
     """用户问题驱动诊断请求模型。"""
